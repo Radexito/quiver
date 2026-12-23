@@ -216,7 +216,7 @@ priv fn plan_emit(
             let d: u64 = def_base + if field.nullable { 1 } else { 0 }
             let kids: Vec<Emit> = Vec.with_capacity(children.len())
             for child in move children {
-                kids.push(move plan_emit(move child, path.clone(), d, rep_base, mut next_leaf, mut leaves))
+                kids.push(move plan_emit(move child, path, d, rep_base, mut next_leaf, mut leaves))
             }
             Emit.Struct { children: move kids, nullable: field.nullable }
         },
@@ -336,7 +336,7 @@ priv fn encode_row_group(
     for lw in move leaves {
         let page_start: u64 = out.len()
         let entries: u64 = lw.entries
-        let body: std.bytes.Bytes = encode_page_body(move lw, specs[c])?
+        let body: std.bytes.Bytes = encode_page_body(move lw, specs[c])
         let compressed: Vec<u8> = compress_page(body.view_of(), options.compression)?
         let header: std.bytes.Bytes = encode_data_page_header(
             entries.to_i32(),
@@ -546,7 +546,7 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
 }
 
 /// The page body: repetition levels, definition levels, then PLAIN values.
-priv fn encode_page_body(move lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes fails { quiver.Error } {
+priv fn encode_page_body(move lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes {
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     if spec.max_rep > 0 {
         let enc: std.bytes.Bytes = encode_levels(lw.reps.view_of(), bit_width(spec.max_rep))

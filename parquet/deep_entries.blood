@@ -9,7 +9,6 @@ priv fn decode_entries(
 ) -> LeafData fails { quiver.Error } {
     let pt: parquet.PhysicalType = plan.phys_type
     let max_def: u32 = plan.max_def.to_u32()
-    let max_rep: u32 = plan.max_rep.to_u32()
     let max_def_u: u64 = plan.max_def
     let max_rep_u: u64 = plan.max_rep
     let reps: Vec<u32> = []
