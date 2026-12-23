@@ -46,7 +46,7 @@ priv fn dictionary_encode_primitive(a: arrow.PrimitiveArray) -> Option<arrow.Dic
     let values: arrow.PrimitiveArray = try {
         arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move unique), arrow.NullBuffer.none(distinct), 0, distinct)?
     } catch {
-        _ => return .None,
+        _ => fail .InvalidPage,
     }
     let keys_arr: arrow.Array = keys.finish()
     let keys_prim: arrow.PrimitiveArray = match keys_arr {
@@ -56,7 +56,7 @@ priv fn dictionary_encode_primitive(a: arrow.PrimitiveArray) -> Option<arrow.Dic
     let da: arrow.DictionaryArray = try {
         arrow.DictionaryArray.from_parts(.Int32, false, move keys_prim, arrow.Array.Primitive(values))?
     } catch {
-        _ => return .None,
+        _ => fail .InvalidPage,
     }
     .Some(move da)
 }
@@ -101,7 +101,7 @@ priv fn dictionary_encode_binary(a: arrow.BinaryArray) -> Option<arrow.Dictionar
             distinct,
         )?
     } catch {
-        _ => return .None,
+        _ => fail .InvalidPage,
     }
     let keys_arr: arrow.Array = keys.finish()
     let keys_prim: arrow.PrimitiveArray = match keys_arr {
@@ -111,7 +111,7 @@ priv fn dictionary_encode_binary(a: arrow.BinaryArray) -> Option<arrow.Dictionar
     let da: arrow.DictionaryArray = try {
         arrow.DictionaryArray.from_parts(.Int32, false, move keys_prim, arrow.Array.Binary(values))?
     } catch {
-        _ => return .None,
+        _ => fail .InvalidPage,
     }
     .Some(move da)
 }
@@ -138,7 +138,7 @@ pub fn decode_file_dictionary(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatc
         if flags[c] {
             let dt: arrow.DataType = f.data_type.clone()
             new_fields.push(arrow.Field.new(
-                f.name.clone(),
+                f.name,
                 .Dictionary { key_type: .Int32, value_type: Box.new(move dt), ordered: false },
                 f.nullable,
             ))
