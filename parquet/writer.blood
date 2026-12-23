@@ -5,6 +5,8 @@ namespace quiver.parquet
 pub enum Compression {
     Uncompressed
     Snappy
+    Gzip
+    Zstd
 }
 
 /// Writer settings.
@@ -19,7 +21,7 @@ pub fn Options.default() -> Options {
 
 /// The shape of one Arrow field as Parquet sees it.
 enum Shape {
-    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32> }
+    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, is_dict: bool }
     Struct { children: Vec<ShapeField> }
     List { item: Box<ShapeField> }
 }
@@ -35,6 +37,7 @@ struct LeafSpec {
     path: Vec<str>
     phys_type: parquet.PhysicalType
     converted_type: Option<i32>
+    is_dict: bool
     max_def: u64
     max_rep: u64
 }
@@ -52,6 +55,10 @@ struct LeafWriter {
     priv reps: Vec<u32>
     priv values: std.bytes.Bytes
     priv bool_bits: BitSink
+    priv codes: Vec<u32>
+    priv dict_values: std.bytes.Bytes
+    priv dict_len: u64
+    priv dict_set: bool
     priv entries: u64
 }
 
@@ -61,6 +68,10 @@ fn LeafWriter.new() -> LeafWriter {
         reps: [],
         values: std.bytes.Bytes.new(),
         bool_bits: BitSink.new(),
+        codes: [],
+        dict_values: std.bytes.Bytes.new(),
+        dict_len: 0,
+        dict_set: false,
         entries: 0,
     }
 }
@@ -139,33 +150,40 @@ pub fn converted_type_of(dt: arrow.DataType) -> Option<i32> {
     }
 }
 
+/// A flat leaf shape for a primitive Arrow type.
+priv fn leaf_shape(move dt: arrow.DataType, is_dict: bool) -> Shape fails { quiver.Error } {
+    let conv: Option<i32> = converted_type_of(dt)
+    match dt {
+        .Boolean => .Leaf { phys_type: .Boolean, converted_type: conv, is_dict: is_dict },
+        .Int8 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .Int16 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .Int32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .UInt8 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .UInt16 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .UInt32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .Int64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .UInt64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .Date32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .Date64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .Time32 { .. } => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
+        .Time64 { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .Timestamp { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .Duration { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
+        .Float32 => .Leaf { phys_type: .Float, converted_type: conv, is_dict: is_dict },
+        .Float64 => .Leaf { phys_type: .Double, converted_type: conv, is_dict: is_dict },
+        .Utf8 => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
+        .LargeUtf8 => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
+        .Binary => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
+        .LargeBinary => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
+        _ => fail .UnsupportedType,
+    }
+}
+
 /// Map one Arrow field (consumed) to its Parquet shape.
 priv fn shape_of_field(move f: arrow.Field) -> ShapeField fails { quiver.Error } {
     let name: str = f.name.clone()
     let nullable: bool = f.nullable
-    let conv: Option<i32> = converted_type_of(f.data_type)
     let shape: Shape = match f.data_type {
-        .Boolean => .Leaf { phys_type: .Boolean, converted_type: conv },
-        .Int8 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .Int16 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .Int32 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .UInt8 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .UInt16 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .UInt32 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .Int64 => .Leaf { phys_type: .Int64, converted_type: conv },
-        .UInt64 => .Leaf { phys_type: .Int64, converted_type: conv },
-        .Date32 => .Leaf { phys_type: .Int32, converted_type: conv },
-        .Date64 => .Leaf { phys_type: .Int64, converted_type: conv },
-        .Time32 { .. } => .Leaf { phys_type: .Int32, converted_type: conv },
-        .Time64 { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
-        .Timestamp { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
-        .Duration { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
-        .Float32 => .Leaf { phys_type: .Float, converted_type: conv },
-        .Float64 => .Leaf { phys_type: .Double, converted_type: conv },
-        .Utf8 => .Leaf { phys_type: .ByteArray, converted_type: conv },
-        .LargeUtf8 => .Leaf { phys_type: .ByteArray, converted_type: conv },
-        .Binary => .Leaf { phys_type: .ByteArray, converted_type: conv },
-        .LargeBinary => .Leaf { phys_type: .ByteArray, converted_type: conv },
         .Struct { fields } => {
             let kids: Vec<ShapeField> = Vec.with_capacity(fields.len())
             for child in move fields {
@@ -183,7 +201,12 @@ priv fn shape_of_field(move f: arrow.Field) -> ShapeField fails { quiver.Error }
             let inner: arrow.Field = box.take()
             .List { item: Box.new(move shape_of_field(move inner)?) }
         },
-        _ => fail .UnsupportedType,
+        .Dictionary { value_type, .. } => {
+            let box: Box<arrow.DataType> = value_type
+            let inner: arrow.DataType = box.take()
+            leaf_shape(move inner, true)?
+        },
+        other => leaf_shape(move other, false)?,
     }
     ShapeField { name: name, nullable: nullable, shape: move shape }
 }
@@ -200,13 +223,14 @@ priv fn plan_emit(
     let path: Vec<str> = parent_path.clone()
     path.push(field.name.clone())
     match field.shape {
-        .Leaf { phys_type, converted_type } => {
+        .Leaf { phys_type, converted_type, is_dict } => {
             let leaf_id: u64 = next_leaf
             next_leaf += 1
             leaves.push(LeafSpec {
                 path: move path,
                 phys_type: phys_type,
                 converted_type: converted_type,
+                is_dict: is_dict,
                 max_def: def_base + if field.nullable { 1 } else { 0 },
                 max_rep: rep_base,
             })
@@ -334,20 +358,45 @@ priv fn encode_row_group(
     let total_uncompressed: i64 = 0
     let c: u64 = 0
     for lw in move leaves {
-        let page_start: u64 = out.len()
         let entries: u64 = lw.entries
-        let body: std.bytes.Bytes = encode_page_body(move lw, specs[c])
-        let compressed: Vec<u8> = compress_page(body.view_of(), options.compression)?
-        let header: std.bytes.Bytes = encode_data_page_header(
+        let pages: EncodedPages = encode_pages(move lw, specs[c])
+        let chunk_start: u64 = out.len()
+        let dict_offset: Option<u64> = if pages.dict_len > 0 {
+            let dict_comp: Vec<u8> = compress_page(pages.dict_body.view_of(), options.compression)?
+            let dh: std.bytes.Bytes = encode_dictionary_page_header(
+                pages.dict_len.to_i32(),
+                pages.dict_body.len().to_i32(),
+                dict_comp.len().to_i32(),
+            )
+            out.push_bytes(dh.view_of())
+            out.push_bytes(dict_comp)
+            total_uncompressed += dh.len().to_i64() + pages.dict_body.len().to_i64()
+            .Some(chunk_start)
+        } else {
+            .None
+        }
+        let data_offset: u64 = out.len()
+        let data_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
+        let enc: parquet.Encoding = if dict_offset is .Some(_) { .RleDictionary } else { .Plain }
+        let dh: std.bytes.Bytes = encode_data_page_header(
             entries.to_i32(),
-            body.len().to_i32(),
-            compressed.len().to_i32(),
+            pages.data_body.len().to_i32(),
+            data_comp.len().to_i32(),
+            enc,
         )
-        out.push_bytes(header.view_of())
-        out.push_bytes(compressed)
-        let chunk_len: u64 = header.len() + compressed.len()
-        total_uncompressed += body.len().to_i64()
-        chunks.push(move encode_column_chunk(specs[c], entries, page_start, chunk_len, options.compression))
+        out.push_bytes(dh.view_of())
+        out.push_bytes(data_comp)
+        total_uncompressed += dh.len().to_i64() + pages.data_body.len().to_i64()
+        let chunk_len: u64 = out.len() - chunk_start
+        chunks.push(move encode_column_chunk(
+            specs[c],
+            entries,
+            dict_offset,
+            chunk_start,
+            data_offset,
+            chunk_len,
+            options.compression,
+        ))
         c += 1
     }
     let rg = CompactWriter.new()
@@ -368,34 +417,56 @@ priv fn emit_array(
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     match arr {
-        .Boolean(a) => {
-            let valid: bool = a.is_valid(idx)
+        .Boolean(_) | .Primitive(_) | .Binary(_) => {
+            let valid: bool = arr.is_valid(idx)
             let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
             if valid {
-                leaves[leaf_id].bool_bits.push(a.value(idx))
+                append_plain_value(arr, idx, mut leaves[leaf_id])?
             }
         },
-        .Primitive(a) => {
-            let valid: bool = a.is_valid(idx)
+        .Dictionary(da) => {
+            let valid: bool = da.is_valid(idx)
             let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
-            if valid {
-                push_primitive_value(a, idx, mut leaves[leaf_id])?
-            }
-        },
-        .Binary(a) => {
-            let valid: bool = a.is_valid(idx)
-            let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
-            if valid {
-                let xs: [u8] = a.bytes_at(idx)
-                if xs.len() > 4_294_967_295 {
-                    fail .ValueTooLarge
+            if !leaves[leaf_id].dict_set {
+                let vals: view arrow.Array = da.values()
+                if arrow.Array.null_count(vals) > 0 {
+                    fail .UnsupportedSchema
                 }
-                leaves[leaf_id].values.push_u32_le(xs.len().to_u32())
-                leaves[leaf_id].values.push_bytes(xs)
+                let tmp = LeafWriter.new()
+                for k in 0..arrow.Array.len(vals) {
+                    append_plain_value(vals, k, mut tmp)?
+                }
+                leaves[leaf_id].dict_len = arrow.Array.len(vals)
+                leaves[leaf_id].dict_values = move tmp.values
+                leaves[leaf_id].dict_set = true
+            }
+            if valid {
+                let code: u64 = da.key_index(idx)
+                if code >= leaves[leaf_id].dict_len {
+                    fail .InvalidPage
+                }
+                leaves[leaf_id].codes.push(code.to_u32())
             }
         },
         .Struct(s) => emit_struct(s, idx, node, rep, def, mut leaves)?,
         .List(l) => emit_list(l, idx, node, rep, def, mut leaves)?,
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Append one valid value in Parquet PLAIN layout.
+priv fn append_plain_value(arr: arrow.Array, idx: u64, mut w: LeafWriter) fails { quiver.Error } {
+    match arr {
+        .Boolean(a) => w.bool_bits.push(a.value(idx)),
+        .Primitive(a) => push_primitive_value(a, idx, mut w)?,
+        .Binary(a) => {
+            let xs: [u8] = a.bytes_at(idx)
+            if xs.len() > 4_294_967_295 {
+                fail .ValueTooLarge
+            }
+            w.values.push_u32_le(xs.len().to_u32())
+            w.values.push_bytes(xs)
+        },
         _ => fail .UnsupportedType,
     }
 }
@@ -410,6 +481,9 @@ priv fn emit_leaf_entry(
 ) -> u64 fails { quiver.Error } {
     match node {
         .Leaf { leaf_id, nullable, .. } => {
+            if !valid && !nullable {
+                fail .SchemaMismatch
+            }
             let d: u64 = def + if valid && nullable { 1 } else { 0 }
             leaves[leaf_id].push_entry(rep, d)
             leaf_id
@@ -545,8 +619,15 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
     out
 }
 
-/// The page body: repetition levels, definition levels, then PLAIN values.
-priv fn encode_page_body(move lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes {
+/// One leaf's encoded page bodies.
+struct EncodedPages {
+    data_body: std.bytes.Bytes
+    dict_body: std.bytes.Bytes
+    dict_len: u64
+}
+
+/// The page bodies: levels, then PLAIN values or dictionary codes.
+priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec) -> EncodedPages {
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     if spec.max_rep > 0 {
         let enc: std.bytes.Bytes = encode_levels(lw.reps.view_of(), bit_width(spec.max_rep))
@@ -558,12 +639,21 @@ priv fn encode_page_body(move lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes
         body.push_u32_le(enc.len().to_u32())
         body.push_bytes(enc.view_of())
     }
-    if spec.phys_type == .Boolean {
-        body.push_bytes(lw.bool_bits.finish().view_of())
+    let dict_len: u64 = lw.dict_len
+    if spec.is_dict && dict_len > 0 {
+        let width: u64 = bit_width(dict_len - 1)
+        let enc: std.bytes.Bytes = encode_levels(lw.codes.view_of(), width)
+        body.push_byte(width.to_u8())
+        body.push_bytes(enc.view_of())
+        EncodedPages { data_body: move body, dict_body: move lw.dict_values, dict_len: dict_len }
     } else {
-        body.push_bytes(lw.values.view_of())
+        if spec.phys_type == .Boolean {
+            body.push_bytes(lw.bool_bits.finish().view_of())
+        } else {
+            body.push_bytes(lw.values.view_of())
+        }
+        EncodedPages { data_body: move body, dict_body: std.bytes.Bytes.new(), dict_len: 0 }
     }
-    body
 }
 
 /// Compress one V1 page body.
@@ -578,6 +668,12 @@ priv fn compress_page(body: [u8], compression: Compression) -> Vec<u8> fails { q
             _ => fail .InvalidPage,
         }
     }
+    if compression == .Gzip {
+        return std.compress.gzip.compress(body)
+    }
+    if compression == .Zstd {
+        return std.compress.zstd.compress(body)
+    }
     fail .UnsupportedCodec
 }
 
@@ -586,14 +682,21 @@ priv fn compression_code(compression: Compression) -> i32 {
     match compression {
         .Uncompressed => 0,
         .Snappy => 1,
+        .Gzip => 2,
+        .Zstd => 6,
     }
 }
 
 /// Thrift `PageHeader` for one V1 data page.
-priv fn encode_data_page_header(num_values: i32, uncompressed_len: i32, compressed_len: i32) -> std.bytes.Bytes {
+priv fn encode_data_page_header(
+    num_values: i32,
+    uncompressed_len: i32,
+    compressed_len: i32,
+    enc: parquet.Encoding,
+) -> std.bytes.Bytes {
     let dph = CompactWriter.new()
     dph.i32_field(1, num_values)
-    dph.i32_field(2, encoding_code(.Plain))
+    dph.i32_field(2, encoding_code(enc))
     dph.i32_field(3, encoding_code(.Rle))
     dph.i32_field(4, encoding_code(.Rle))
     dph.stop()
@@ -606,26 +709,51 @@ priv fn encode_data_page_header(num_values: i32, uncompressed_len: i32, compress
     ph.into_bytes()
 }
 
+/// Thrift `PageHeader` for one dictionary page.
+priv fn encode_dictionary_page_header(num_values: i32, uncompressed_len: i32, compressed_len: i32) -> std.bytes.Bytes {
+    let dph = CompactWriter.new()
+    dph.i32_field(1, num_values)
+    dph.i32_field(2, encoding_code(.Plain))
+    dph.stop()
+    let ph = CompactWriter.new()
+    ph.i32_field(1, 2)
+    ph.i32_field(2, uncompressed_len)
+    ph.i32_field(3, compressed_len)
+    ph.struct_field(7, dph.into_bytes())
+    ph.stop()
+    ph.into_bytes()
+}
+
 /// Thrift `ColumnChunk` with its embedded `ColumnMetaData`.
 priv fn encode_column_chunk(
     spec: LeafSpec,
     entries: u64,
-    page_start: u64,
+    dict_offset: Option<u64>,
+    chunk_start: u64,
+    data_offset: u64,
     chunk_len: u64,
     compression: Compression,
 ) -> std.bytes.Bytes {
     let cm = CompactWriter.new()
     cm.i32_field(1, physical_code(spec.phys_type))
-    cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
+    if dict_offset is .Some(_) {
+        cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle), encoding_code(.RleDictionary)])
+    } else {
+        cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
+    }
     cm.str_list_field(3, spec.path.view_of())
     cm.i32_field(4, compression_code(compression))
     cm.i64_field(5, entries.to_i64())
     cm.i64_field(6, chunk_len.to_i64())
     cm.i64_field(7, chunk_len.to_i64())
-    cm.i64_field(9, page_start.to_i64())
+    cm.i64_field(9, data_offset.to_i64())
+    match dict_offset {
+        .Some(d) => cm.i64_field(11, d.to_i64()),
+        .None => {},
+    }
     cm.stop()
     let cc = CompactWriter.new()
-    cc.i64_field(2, page_start.to_i64())
+    cc.i64_field(2, chunk_start.to_i64())
     cc.struct_field(3, cm.into_bytes())
     cc.stop()
     cc.into_bytes()

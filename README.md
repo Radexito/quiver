@@ -13,11 +13,13 @@ writes whole columns.
 - `quiver.Table`: an Arrow schema plus record batches, with row/column counts.
 - `quiver.parquet.encode` / `encode_table`: Arrow to Parquet.
   - One row group per record batch.
-  - PLAIN values, V1 data pages, optional Snappy compression.
+  - PLAIN values, V1 data pages, optional Snappy, Gzip or Zstd compression.
   - Boolean, signed/unsigned integers, float32/float64, UTF-8 and binary
     strings, date32/date64, time, timestamp and duration.
   - Nested `List` and `Struct` columns, with full repetition/definition
     levels (Dremel shredding).
+  - Arrow `Dictionary` columns become Parquet dictionary pages with
+    RLE_DICTIONARY codes.
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
   List/Struct schemas.
   - Quiver's own footer parser (`read_file_metadata`).
@@ -83,6 +85,5 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- Dictionary-typed Arrow columns are not written.
-- The writer emits PLAIN V1 pages only (optionally Snappy-compressed).
+- The writer emits PLAIN and dictionary values in V1 pages only.
 - Parquet level encodings other than RLE/bit-packed are not decoded.

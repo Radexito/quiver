@@ -237,3 +237,19 @@ test "parquet reader rejects non-parquet input" {
     }
     assert !ok
 }
+
+test "parquet writer compresses with gzip and zstd" {
+    let b = arrow.Int64Builder.new()
+    b.append(5)
+    b.append_null()
+    b.append(-9)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("n", .Int64, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    for comp in [Compression.Gzip, Compression.Zstd] {
+        let bytes: Vec<u8> = encode_with(schema, batches, Options { compression: comp })?
+        let (_, decoded) = decode_file(bytes)?
+        check_i64(decoded[0].column(0), [.Some(5), .None, .Some(-9)])
+    }
+}

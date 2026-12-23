@@ -1,0 +1,46 @@
+namespace quiver.parquet
+
+test "parquet writer writes arrow dictionary columns" {
+    let values = arrow.StringBuilder.new()
+    values.append("red")?
+    values.append("green")?
+    values.append("blue")?
+    let keys_bytes = std.bytes.Bytes.new()
+    keys_bytes.push_u32_le(0)
+    keys_bytes.push_u32_le(1)
+    keys_bytes.push_u32_le(0)
+    keys_bytes.push_u32_le(2)
+    keys_bytes.push_u32_le(0)
+    let key_nulls = std.bytes.Bytes.new()
+    key_nulls.push_byte(27)
+    let keys = arrow.PrimitiveArray.from_parts(
+        .Int32,
+        arrow.Buffer.from_bytes(move keys_bytes),
+        arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(move key_nulls), 0, 5)?,
+        0,
+        5,
+    )?
+    let da = arrow.DictionaryArray.from_parts(.Int32, false, move keys, values.finish())?
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new(
+            "color",
+            .Dictionary { key_type: .Int32, value_type: Box.new(.Utf8), ordered: false },
+            true,
+        ),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.Dictionary(da)])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema.num_fields() == 1
+    assert batches[0].num_rows() == 5
+    match batches[0].column(0) {
+        .Binary(a) => {
+            assert a.get_str(0)? == .Some("red")
+            assert a.get_str(1)? == .Some("green")
+            assert a.get_str(2)? == .None
+            assert a.get_str(3)? == .Some("blue")
+            assert a.get_str(4)? == .Some("red")
+        },
+        _ => assert false,
+    }
+}
