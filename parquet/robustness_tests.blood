@@ -1,0 +1,97 @@
+namespace quiver.parquet
+
+/// A valid small file used as the base for corruption tests.
+priv fn sample_file() -> Vec<u8> fails { arrow.Error, quiver.Error } {
+    let b = arrow.Int64Builder.new()
+    b.append(1)
+    b.append_null()
+    b.append(-3)
+    let s = arrow.StringBuilder.new()
+    s.append("x")?
+    s.append("yy")?
+    s.append_null()
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("n", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish(), s.finish()])?
+    encode(schema, [batch])?
+}
+
+/// Decode `data`, treating both success and a clean failure as survival.
+priv fn survives(data: [u8]) -> bool {
+    try {
+        let _ = decode_file(data)?
+        true
+    } catch {
+        _ => true,
+    }
+}
+
+/// Decode `data` and report whether it failed cleanly (true) or decoded (false).
+priv fn rejected(data: [u8]) -> bool {
+    try {
+        let _ = decode_file(data)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "reader rejects truncated files cleanly" {
+    let data: Vec<u8> = sample_file()?
+    let len: u64 = data.len()
+    for cut in [0u64, 4u64, 8u64, len / 2, len - 1] {
+        let part: [u8] = data[0..cut]
+        assert rejected(part)
+    }
+}
+
+test "reader rejects bad footers cleanly" {
+    assert rejected(b"")
+    assert rejected(b"PAR1")
+    assert rejected(b"PAR1garbagePAR1")
+    let data: Vec<u8> = sample_file()?
+    let bad: Vec<u8> = data.clone()
+    bad[data.len() - 8] = 0xff
+    bad[data.len() - 7] = 0xff
+    bad[data.len() - 6] = 0xff
+    bad[data.len() - 5] = 0xff
+    assert rejected(bad)
+}
+
+test "reader never traps on single byte corruption" {
+    let data: Vec<u8> = sample_file()?
+    for at in 4..data.len() - 8 {
+        let copy: Vec<u8> = data.clone()
+        copy[at] = copy[at] ^ 0xff
+        assert survives(copy)
+    }
+}
+
+test "metadata reader rejects an empty footer" {
+    let ok: bool = try {
+        let _ = read_file_metadata(b"PAR1....PAR1")?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !ok
+}
+
+test "reader never traps on corrupted real files" {
+    provide { std.sys.Host } {
+        let flat: Vec<u8> = std.sys.Fs.read("testdata/pyarrow_default.parquet")?
+        for at in 4..flat.len() - 8 {
+            let copy: Vec<u8> = flat.clone()
+            copy[at] = copy[at] ^ 0xff
+            assert survives(copy)
+        }
+        let nested: Vec<u8> = std.sys.Fs.read("testdata/nested.parquet")?
+        for at in 4..nested.len() - 8 {
+            let copy: Vec<u8> = nested.clone()
+            copy[at] = copy[at] ^ 0xff
+            assert survives(copy)
+        }
+    }
+}

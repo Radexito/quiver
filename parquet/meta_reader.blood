@@ -1,5 +1,10 @@
 namespace quiver.parquet
 
+/// Caps against allocation bombs from untrusted footers.
+priv const MAX_SCHEMA_ELEMS: u64 = 65_536
+priv const MAX_ROW_GROUPS: u64 = 1_000_000
+priv const MAX_COLUMNS: u64 = 65_536
+
 /// One Parquet `SchemaElement`, as stored in the footer.
 pub struct SchemaElementMeta {
     pub phys_type: Option<parquet.PhysicalType>
@@ -314,7 +319,7 @@ priv fn read_row_group(data: [u8], mut r: CompactReader, depth: u64) -> RowGroup
             }
             has_columns = true
             let (etype, count) = read_list_header(data, mut r)?
-            if etype != CT_STRUCT {
+            if etype != CT_STRUCT || count > MAX_COLUMNS {
                 fail .InvalidThrift
             }
             columns.reserve(count)
@@ -368,7 +373,7 @@ pub fn read_file_metadata(file: [u8]) -> FileMetadata fails { quiver.Error } {
             }
             has_schema = true
             let (etype, count) = read_list_header(footer, mut r)?
-            if etype != CT_STRUCT {
+            if etype != CT_STRUCT || count > MAX_SCHEMA_ELEMS {
                 fail .InvalidThrift
             }
             schema.reserve(count)
@@ -384,7 +389,7 @@ pub fn read_file_metadata(file: [u8]) -> FileMetadata fails { quiver.Error } {
             }
             has_groups = true
             let (etype, count) = read_list_header(footer, mut r)?
-            if etype != CT_STRUCT {
+            if etype != CT_STRUCT || count > MAX_ROW_GROUPS {
                 fail .InvalidThrift
             }
             row_groups.reserve(count)
