@@ -1,0 +1,232 @@
+namespace quiver.parquet
+
+/// Decode one column chunk into per-entry levels and value buffers.
+priv fn decode_entries(
+    chunk: [u8],
+    total_values: u64,
+    plan: LeafPlan,
+    codec: parquet.CompressionCodec,
+) -> LeafData fails { quiver.Error } {
+    let pt: parquet.PhysicalType = plan.phys_type
+    let max_def: u32 = plan.max_def.to_u32()
+    let max_rep: u32 = plan.max_rep.to_u32()
+    let max_def_u: u64 = plan.max_def
+    let max_rep_u: u64 = plan.max_rep
+    let reps: Vec<u32> = []
+    let defs: Vec<u32> = []
+    let codes: Vec<u32> = []
+    let values: std.bytes.Bytes = std.bytes.Bytes.new()
+    let offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    if pt == .ByteArray {
+        offsets.push_u32_le(0)
+    }
+    let bool_bits: BitSink = BitSink.new()
+    let dict_values: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dict_offsets: Vec<u32> = []
+    let dict_len: u64 = 0
+    let has_dict: bool = false
+    let seen: u64 = 0
+    let pos: u64 = 0
+    while seen < total_values {
+        let (ph, body_off) = parse_page_header(chunk, pos)?
+        let comp: u64 = ph.compressed_page_size.to_u64()
+        if body_off > chunk.len() || comp > chunk.len() - body_off {
+            fail .Truncated
+        }
+        let body: [u8] = chunk[body_off..body_off + comp]
+        pos = body_off + comp
+        let nvals: u64 = ph.num_values.to_u64()
+        if ph.page_type == 2 {
+            let raw: Vec<u8> = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
+            load_dictionary(pt, raw.view_of(), nvals, mut dict_values, mut dict_offsets)?
+            dict_len = nvals
+            has_dict = true
+            continue
+        }
+        let is_v2: bool = ph.page_type == 3 || ph.is_v2
+        if ph.page_type != 0 && ph.page_type != 3 {
+            fail .UnsupportedEncoding
+        }
+        if nvals == 0 || nvals > total_values - seen {
+            fail .InvalidPage
+        }
+        let payload: Vec<u8> = if is_v2 {
+            if ph.rep_levels_byte_length < 0 || ph.def_levels_byte_length < 0 {
+                fail .UnsupportedSchema
+            }
+            let rl: u64 = ph.rep_levels_byte_length.to_u64()
+            let dl: u64 = ph.def_levels_byte_length.to_u64()
+            if rl > body.len() || dl > body.len() - rl || rl + dl > ph.uncompressed_page_size.to_u64() {
+                fail .Truncated
+            }
+            if max_rep_u > 0 {
+                decode_rle_hybrid(body[0..rl], bit_width(max_rep_u), nvals, mut reps)?
+            } else if rl != 0 {
+                fail .InvalidPage
+            }
+            if max_def_u > 0 {
+                decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut defs)?
+            }
+            let vals_raw: [u8] = body[rl + dl..]
+            let vals_uncomp: u64 = ph.uncompressed_page_size.to_u64() - rl - dl
+            if ph.is_compressed && codec != .Uncompressed {
+                decompress_page(codec, vals_raw, vals_uncomp)?
+            } else {
+                if vals_raw.len() != vals_uncomp {
+                    fail .InvalidPage
+                }
+                std.slice.to_vec(vals_raw)
+            }
+        } else {
+            let raw: Vec<u8> = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
+            let page: [u8] = raw.view_of()
+            let voff: u64 = 0
+            if max_rep_u > 0 {
+                if page.len() < 4 {
+                    fail .Truncated
+                }
+                let rlen: u64 = std.bytes.load_u32_le(page, 0).to_u64()
+                if rlen > page.len() - 4 {
+                    fail .Truncated
+                }
+                decode_rle_hybrid(page[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
+                voff = 4 + rlen
+            }
+            if max_def_u > 0 {
+                if voff > page.len() || page.len() - voff < 4 {
+                    fail .Truncated
+                }
+                let dlen: u64 = std.bytes.load_u32_le(page, voff).to_u64()
+                voff += 4
+                if dlen > page.len() - voff {
+                    fail .Truncated
+                }
+                decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut defs)?
+                voff += dlen
+            }
+            std.slice.to_vec(page[voff..])
+        }
+        let page: [u8] = payload.view_of()
+        let page_nulls: u64 = 0
+        for i in 0..nvals {
+            let valid: bool = max_def == 0 || defs[i] == max_def
+            if !valid {
+                page_nulls += 1
+            }
+        }
+        if is_v2 && ph.num_nulls.to_u64() != page_nulls {
+            fail .InvalidPage
+        }
+        if pt == .Boolean && ph.encoding == 3 {
+            if page.len() < 4 {
+                fail .Truncated
+            }
+            let rle_len: u64 = std.bytes.load_u32_le(page, 0).to_u64()
+            if rle_len > page.len() - 4 {
+                fail .Truncated
+            }
+            codes.clear()
+            decode_rle_hybrid(page[4..4 + rle_len], 1, nvals - page_nulls, mut codes)?
+            let k: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    bool_bits.push(codes[k] == 1)
+                    k += 1
+                } else {
+                    bool_bits.push(false)
+                }
+            }
+        } else if ph.encoding == 2 || ph.encoding == 8 {
+            if !has_dict || pt == .Boolean || page.len() == 0 {
+                fail .UnsupportedEncoding
+            }
+            let bw: u64 = page[0].to_u64()
+            codes.clear()
+            decode_rle_hybrid(page[1..], bw, nvals - page_nulls, mut codes)?
+            append_dict_values(
+                pt,
+                codes,
+                dict_values.view_of(),
+                dict_offsets,
+                dict_len,
+                defs,
+                max_def,
+                nvals,
+                mut values,
+                mut offsets,
+            )?
+        } else if ph.encoding != 0 {
+            fail .UnsupportedEncoding
+        } else if pt == .Boolean {
+            let k: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    bool_bits.push(get_bit(page, k))
+                    k += 1
+                } else {
+                    bool_bits.push(false)
+                }
+            }
+        } else if pt == .Int32 || pt == .Float {
+            let vpos: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > page.len() || page.len() - vpos < 4 {
+                        fail .Truncated
+                    }
+                    values.push_bytes(page[vpos..vpos + 4])
+                    vpos += 4
+                } else {
+                    values.push_u32_le(0)
+                }
+            }
+        } else if pt == .Int64 || pt == .Double {
+            let vpos: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > page.len() || page.len() - vpos < 8 {
+                        fail .Truncated
+                    }
+                    values.push_bytes(page[vpos..vpos + 8])
+                    vpos += 8
+                } else {
+                    values.push_u64_le(0)
+                }
+            }
+        } else if pt == .ByteArray {
+            let vpos: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > page.len() || page.len() - vpos < 4 {
+                        fail .Truncated
+                    }
+                    let slen: u64 = std.bytes.load_u32_le(page, vpos).to_u64()
+                    vpos += 4
+                    if slen > page.len() - vpos {
+                        fail .Truncated
+                    }
+                    values.push_bytes(page[vpos..vpos + slen])
+                    vpos += slen
+                }
+                offsets.push_u32_le(values.len().to_u32())
+            }
+        } else {
+            fail .UnsupportedType
+        }
+        seen += nvals
+    }
+    let bool_values: std.bytes.Bytes = bool_bits.finish()
+    LeafData {
+        reps: move reps,
+        defs: move defs,
+        values: move values,
+        offsets: move offsets,
+        bool_values: move bool_values,
+        entries: total_values,
+    }
+}

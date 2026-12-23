@@ -18,11 +18,18 @@ writes whole columns.
     strings, date32/date64, time, timestamp and duration.
   - Nested `List` and `Struct` columns, with full repetition/definition
     levels (Dremel shredding).
-- `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow.
+- `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow (flat).
   - Reads the footer metadata through Blood's `parquet` package.
   - Handles V1 and V2 data pages, PLAIN and dictionary encodings, and
     RLE-encoded booleans.
   - Decodes Snappy, Gzip and Zstd compressed pages.
+- `quiver.parquet.decode_nested_file`: Parquet to Arrow for any flat or
+  nested List/Struct schema.
+  - Quiver's own footer parser (`read_file_metadata`), since Blood's
+    `parquet` package only accepts flat schemas.
+  - Rebuilds nested arrays from repetition/definition levels.
+  - A decode followed by an encode reproduces Quiver-written files byte for
+    byte, and pyarrow's nested files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.
 
 Round trips are covered by tests through Blood's own `parquet` reader, and the
@@ -36,11 +43,15 @@ read back as equal tables. Fixtures live in `testdata/`.
 The package has a small demo entry:
 
 ```sh
-blood run -- write /tmp/quiver_demo.parquet
+blood run -- write /tmp/quiver_demo.parquet [snappy]
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
+blood run -- deep /tmp/pyarrow_nested.parquet /tmp/quiver_out.parquet
+blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
+blood run -- inspect /tmp/out.parquet
 ```
 
-`convert` decodes a Parquet file into Arrow batches and writes it back.
+`convert` uses the flat reader, `deep` the general nested reader, and
+`ipc2parquet` bridges Arrow IPC files into Parquet.
 
 ## Layout
 
@@ -70,9 +81,8 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- The reader still assumes a flat schema; nested columns are written but not
-  yet read back. (Blood's own `parquet` metadata parser rejects nested
-  schemas, so the nested reader needs Quiver's own footer parser.)
 - Dictionary-typed Arrow columns are not written.
 - The writer emits PLAIN V1 pages only (optionally Snappy-compressed).
 - Parquet level encodings other than RLE/bit-packed are not decoded.
+- `decode_file` (flat) and `decode_nested_file` (general) are separate paths;
+  they will merge once the general path covers every flat fixture.

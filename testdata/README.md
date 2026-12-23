@@ -52,3 +52,9 @@ with pa.OSFile('testdata/nested.arrow', 'wb') as f:
     with ipc.new_file(f, t.schema) as w:
         w.write_table(t)
 ```
+
+`nested.parquet` is the nested IPC fixture written as Parquet by Quiver:
+
+```sh
+.tools/blood/blood run -- ipc2parquet testdata/nested.arrow testdata/nested.parquet
+```

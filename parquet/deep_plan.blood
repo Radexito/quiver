@@ -1,0 +1,207 @@
+namespace quiver.parquet
+
+/// One leaf's level bounds and physical type in the schema plan.
+struct LeafPlan {
+    max_def: u64
+    max_rep: u64
+    phys_type: parquet.PhysicalType
+}
+
+/// Decoded entries of one column chunk.
+///
+/// There is one level pair per entry. Value buffers hold one slot per entry:
+/// null entries keep a placeholder, which is exactly Arrow's layout.
+struct LeafData {
+    priv reps: Vec<u32>
+    priv defs: Vec<u32>
+    priv values: std.bytes.Bytes
+    priv offsets: std.bytes.Bytes
+    priv bool_values: std.bytes.Bytes
+    priv entries: u64
+}
+
+/// How a Parquet schema node maps to Arrow.
+enum NodeKind {
+    Leaf { phys_type: parquet.PhysicalType }
+    Struct { children: Vec<PlanNode> }
+    List { item: Vec<PlanNode> }
+}
+
+/// One node of the Arrow view of a Parquet schema.
+struct PlanNode {
+    field: arrow.Field
+    def_level: u64
+    rep_depth: u64
+    leaf_start: u64
+    leaf_count: u64
+    kind: NodeKind
+}
+
+/// Arrow data type for a Parquet physical/logical pair.
+priv fn arrow_type_of(pt: parquet.PhysicalType, converted: Option<i32>) -> arrow.DataType fails { quiver.Error } {
+    match pt {
+        .Boolean => .Boolean,
+        .Int32 => {
+            match converted {
+                .Some(ct) => if ct >= 11 && ct <= 13 { .UInt32 } else { .Int32 },
+                .None => .Int32,
+            }
+        },
+        .Int64 => {
+            match converted {
+                .Some(ct) => if ct == 14 { .UInt64 } else { .Int64 },
+                .None => .Int64,
+            }
+        },
+        .Float => .Float32,
+        .Double => .Float64,
+        .ByteArray => {
+            match converted {
+                .Some(ct) => if ct == 0 || ct == 19 { .Utf8 } else { .Binary },
+                .None => .Binary,
+            }
+        },
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Build one plan node (consuming schema elements from `idx`).
+priv fn build_plan_node(
+    elems: [SchemaElementMeta],
+    mut idx: u64,
+    def_base: u64,
+    rep_base: u64,
+    mut next_leaf: u64,
+    mut leaf_plans: Vec<LeafPlan>,
+) -> PlanNode fails { quiver.Error } {
+    if idx >= elems.len() {
+        fail .InvalidThrift
+    }
+    let at: u64 = idx
+    idx += 1
+    let repetition: parquet.RepetitionType = match elems[at].repetition {
+        .Some(r) => r,
+        .None => .Required,
+    }
+    if repetition == .Repeated {
+        fail .UnsupportedSchema
+    }
+    let def: u64 = def_base + if repetition == .Required { 0 } else { 1 }
+    let nullable: bool = repetition == .Optional
+    let name: str = elems[at].name.clone()
+    let converted: Option<i32> = elems[at].converted_type
+    match elems[at].phys_type {
+        .Some(pt) => {
+            let leaf_id: u64 = next_leaf
+            next_leaf += 1
+            leaf_plans.push(LeafPlan { max_def: def, max_rep: rep_base, phys_type: pt })
+            let dt: arrow.DataType = arrow_type_of(pt, converted)?
+            PlanNode {
+                field: arrow.Field.new(name, move dt, nullable),
+                def_level: def,
+                rep_depth: rep_base,
+                leaf_start: leaf_id,
+                leaf_count: 1,
+                kind: .Leaf { phys_type: pt },
+            }
+        },
+        .None => {
+            let kid_count: u64 = match elems[at].num_children {
+                .Some(c) => {
+                    if c < 0 {
+                        fail .InvalidThrift
+                    }
+                    c.to_u64()
+                },
+                .None => 0,
+            }
+            if converted is .Some(ct) && ct == 3 {
+                // LIST: this group has one repeated group child, whose child is the element.
+                if kid_count != 1 || idx >= elems.len() {
+                    fail .UnsupportedSchema
+                }
+                let repeated: parquet.RepetitionType = match elems[idx].repetition {
+                    .Some(r) => r,
+                    .None => .Required,
+                }
+                if repeated != .Repeated || elems[idx].phys_type is .Some(_) {
+                    fail .UnsupportedSchema
+                }
+                idx += 1
+                let inner: PlanNode = build_plan_node(elems, mut idx, def + 1, rep_base + 1, mut next_leaf, mut leaf_plans)?
+                let item_field: arrow.Field = inner.field.clone()
+                let item: Vec<PlanNode> = []
+                item.push(move inner)
+                PlanNode {
+                    field: arrow.Field.new(name, .List { item: Box.new(item_field) }, nullable),
+                    def_level: def,
+                    rep_depth: rep_base,
+                    leaf_start: item[0].leaf_start,
+                    leaf_count: item[0].leaf_count,
+                    kind: .List { item: move item },
+                }
+            } else {
+                if kid_count == 0 {
+                    fail .UnsupportedSchema
+                }
+                let children: Vec<PlanNode> = Vec.with_capacity(kid_count)
+                for _ in 0..kid_count {
+                    children.push(build_plan_node(elems, mut idx, def, rep_base, mut next_leaf, mut leaf_plans)?)
+                }
+                let fields: Vec<arrow.Field> = Vec.with_capacity(children.len())
+                let leaf_start: u64 = children[0].leaf_start
+                let leaf_count: u64 = 0
+                for c in children {
+                    fields.push(c.field.clone())
+                    leaf_count += c.leaf_count
+                }
+                PlanNode {
+                    field: arrow.Field.new(name, .Struct { fields: move fields }, nullable),
+                    def_level: def,
+                    rep_depth: rep_base,
+                    leaf_start: leaf_start,
+                    leaf_count: leaf_count,
+                    kind: .Struct { children: move children },
+                }
+            }
+        },
+    }
+}
+
+/// The Arrow schema and plan tree for a Parquet footer.
+pub fn plan_schema(meta: FileMetadata) -> (arrow.Schema, Vec<PlanNode>, Vec<LeafPlan>) fails { quiver.Error } {
+    if meta.schema.is_empty() {
+        fail .InvalidThrift
+    }
+    let root_children: u64 = match meta.schema[0].num_children {
+        .Some(c) => {
+            if c < 0 {
+                fail .InvalidThrift
+            }
+            c.to_u64()
+        },
+        .None => fail .InvalidThrift,
+    }
+    if root_children == 0 {
+        fail .EmptySchema
+    }
+    let idx: u64 = 1
+    let next_leaf: u64 = 0
+    let leaf_plans: Vec<LeafPlan> = []
+    let nodes: Vec<PlanNode> = Vec.with_capacity(root_children)
+    for _ in 0..root_children {
+        nodes.push(build_plan_node(
+            meta.schema.view_of(),
+            mut idx,
+            0,
+            0,
+            mut next_leaf,
+            mut leaf_plans,
+        )?)
+    }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        fields.push(n.field.clone())
+    }
+    (arrow.Schema.new(move fields), move nodes, move leaf_plans)
+}

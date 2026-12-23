@@ -39,3 +39,50 @@ test "nested writer produces a parquet file" {
         assert std.bytes.eq(out[out.len() - 4..out.len()], b"PAR1")
     }
 }
+
+test "nested reader inverts the writer byte for byte" {
+    provide { std.sys.Host } {
+        let original: Vec<u8> = std.sys.Fs.read("testdata/nested.parquet")?
+        let (schema, batches) = decode_nested_file(original)?
+        let again: Vec<u8> = encode(schema, batches)?
+        assert std.bytes.eq(again, original)
+    }
+}
+
+test "nested reader reconstructs list values" {
+    provide { std.sys.Host } {
+        let original: Vec<u8> = std.sys.Fs.read("testdata/nested.parquet")?
+        let (_, batches) = decode_nested_file(original)?
+        let b: arrow.RecordBatch = batches[0]
+        assert b.num_rows() == 3
+        match b.column(2) {
+            .List(l) => {
+                assert l.is_valid(0)
+                let (s0, e0) = l.value_range(0)
+                assert e0 - s0 == 2
+                match l.values() {
+                    .Binary(a) => {
+                        assert a.get_str(s0)? == .Some("a")
+                        assert a.get_str(s0 + 1)? == .Some("b")
+                    },
+                    _ => assert false,
+                }
+                assert l.is_valid(1)
+                let (s1, e1) = l.value_range(1)
+                assert s1 == e1
+                assert !l.is_valid(2)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "nested reader handles flat pyarrow files" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/pyarrow_default.parquet")?
+        let (schema, batches) = decode_nested_file(data)?
+        assert schema.num_fields() == 8
+        assert batches.len() == 1
+        assert batches[0].num_rows() == 3
+    }
+}
