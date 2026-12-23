@@ -220,7 +220,7 @@ test "parquet reader round-trips snappy pages" {
         arrow.Field.new("s", .Utf8, true),
     ])
     let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish(), sb.finish()])?
-    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { compression: .Snappy })?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { compression: .Snappy })?
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
     assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.codec == .Snappy
     let (out_schema, batches) = decode_file(bytes)?
