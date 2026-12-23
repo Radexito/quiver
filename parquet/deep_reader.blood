@@ -457,6 +457,28 @@ priv fn assemble_node(
 /// Per-chunk cap against allocation bombs (matches Blood's parquet limits).
 priv const MAX_CHUNK_VALUES: u64 = 67_108_864
 
+/// First byte of a column chunk (dictionary page when present).
+priv fn chunk_start(cm: ColumnMeta) -> u64 fails { quiver.Error } {
+    let start_i: i64 = match cm.dictionary_page_offset {
+        .Some(d) => if d < cm.data_page_offset { d } else { cm.data_page_offset },
+        .None => cm.data_page_offset,
+    }
+    if start_i < 0 || cm.total_compressed_size < 0 {
+        fail .InvalidPage
+    }
+    start_i.to_u64()
+}
+
+/// The bytes of one column chunk.
+priv fn chunk_bytes(file: [u8], cm: ColumnMeta) -> [u8] fails { quiver.Error } {
+    let start: u64 = chunk_start(cm)?
+    let len: u64 = cm.total_compressed_size.to_u64()
+    if start > file.len() || len > file.len() - start {
+        fail .Truncated
+    }
+    file[start..start + len]
+}
+
 /// Decode one row group into an Arrow record batch.
 priv fn decode_row_group_nested(
     file: [u8],
@@ -479,23 +501,12 @@ priv fn decode_row_group_nested(
     let starts: Vec<u64> = []
     for c in 0..leaf_plans.len() {
         let cm: ColumnMeta = meta.row_groups[rg].columns[c]
-        let start_i: i64 = match cm.dictionary_page_offset {
-            .Some(d) => if d < cm.data_page_offset { d } else { cm.data_page_offset },
-            .None => cm.data_page_offset,
-        }
-        if start_i < 0 || cm.total_compressed_size < 0 {
-            fail .InvalidPage
-        }
-        let start: u64 = start_i.to_u64()
-        let len: u64 = cm.total_compressed_size.to_u64()
-        if start > file.len() || len > file.len() - start {
-            fail .Truncated
-        }
+        let chunk: [u8] = chunk_bytes(file, cm)?
         let total_values: u64 = cm.num_values.to_u64()
         if total_values > MAX_CHUNK_VALUES {
             fail .InvalidPage
         }
-        let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec, mut level_scratch)?
+        let ld: LeafData = decode_entries(chunk, total_values, leaf_plans[c], cm.codec, mut level_scratch, [])?
         let sel: IndexSel = IndexSel.identity(ld.entries)
         all.push(move sel)
         leaves.push(move ld)
@@ -578,6 +589,17 @@ priv fn predicate_bytes(value: parquet.PredValue, pt: parquet.PhysicalType) -> O
     }
 }
 
+/// A column index with no pages (every check returns true).
+priv fn empty_column_index() -> ColumnIndex {
+    ColumnIndex {
+        null_pages: [],
+        min_values: [],
+        max_values: [],
+        boundary_order: 0,
+        null_counts: [],
+    }
+}
+
 /// Whether a row group can contain a row matching every filter.
 ///
 /// Conservative: uses column statistics, page indexes and bloom filters,
@@ -605,14 +627,7 @@ priv fn row_group_may_match(file: [u8], meta: FileMetadata, rg: u64, filters: Ve
         } else if cm.null_count is .Some(nc) && nc >= nrows {
             return false
         }
-        let empty = ColumnIndex {
-            null_pages: [],
-            min_values: [],
-            max_values: [],
-            boundary_order: 0,
-            null_counts: [],
-        }
-        let pci: ColumnIndex = read_column_index(file, cm) ?? empty
+        let pci: ColumnIndex = read_column_index(file, cm) ?? empty_column_index()
         if pci.min_values.len() > 0 {
             let any: bool = for pg in 0..pci.min_values.len() {
                 if page_can_match(pci, pg, pt, pred) {
@@ -804,15 +819,195 @@ priv fn filter_batch_rows(batch: arrow.RecordBatch, filters: Vec<Filter>) -> arr
     }
 }
 
+/// Whether every top-level node is a primitive leaf.
+priv fn all_flat(nodes: [PlanNode]) -> bool {
+    for n in nodes {
+        if !is_leaf_node(n) {
+            return false
+        }
+    }
+    true
+}
+
+/// Page keep-mask for one filter, from its ColumnIndex and OffsetIndex.
+///
+/// Empty when the column has no usable page index or every page can match.
+priv fn page_mask_for(file: [u8], meta: FileMetadata, rg: u64, f: Filter) -> Vec<bool> {
+    let mask: Vec<bool> = []
+    if f.column >= meta.row_groups[rg].columns.len() {
+        return mask
+    }
+    let cm: ColumnMeta = meta.row_groups[rg].columns[f.column].clone()
+    let ci: ColumnIndex = read_column_index(file, cm) ?? empty_column_index()
+    if ci.min_values.len() < 2 {
+        return mask
+    }
+    let oi: OffsetIndex = read_offset_index(file, cm) ?? OffsetIndex { page_locations: [] }
+    if oi.page_locations.len() != ci.min_values.len() {
+        return mask
+    }
+    let pred = parquet.Predicate { col_index: f.column, op: f.op, value: f.value.clone() }
+    let pruned: bool = false
+    for p in 0..ci.min_values.len() {
+        let keep: bool = page_can_match(ci, p, cm.phys_type, pred)
+        if !keep {
+            pruned = true
+        }
+        mask.push(keep)
+    }
+    if !pruned {
+        mask.clear()
+    }
+    mask
+}
+
+/// Decode a flat row group, skipping non-matching pages of the filter column.
+///
+/// The filter column is decoded page by page; its exact matches select the
+/// rows that every other column is then filtered by.
+priv fn decode_row_group_flat_filtered(
+    file: [u8],
+    meta: FileMetadata,
+    rg: u64,
+    move schema: arrow.Schema,
+    nodes: [PlanNode],
+    leaf_plans: [LeafPlan],
+    f: Filter,
+    page_mask: [bool],
+) -> arrow.RecordBatch fails { quiver.Error } {
+    let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
+    let oi: OffsetIndex = read_offset_index(file, meta.row_groups[rg].columns[f.column].clone())?
+    if oi.page_locations.len() != page_mask.len() {
+        fail .InvalidPage
+    }
+    let selected: Vec<u64> = []
+    for p in 0..page_mask.len() {
+        if page_mask[p] {
+            let start: u64 = oi.page_locations[p].first_row_index.to_u64()
+            let end: u64 = if p + 1 < oi.page_locations.len() {
+                oi.page_locations[p + 1].first_row_index.to_u64()
+            } else {
+                nrows
+            }
+            for row in start..end {
+                selected.push(row)
+            }
+        }
+    }
+    let level_scratch: Vec<u32> = []
+    let cm_f: ColumnMeta = meta.row_groups[rg].columns[f.column].clone()
+    let fld: LeafData = decode_entries(
+        chunk_bytes(file, cm_f)?,
+        cm_f.num_values.to_u64(),
+        leaf_plans[f.column],
+        cm_f.codec,
+        mut level_scratch,
+        page_mask,
+    )?
+    let compact: arrow.Array = build_flat_leaf(nodes[f.column], move fld, leaf_plans[f.column].phys_type)?
+    if compact.len() != selected.len() {
+        fail .InvalidPage
+    }
+    let local: Vec<bool> = []
+    for _ in 0..selected.len() {
+        local.push(true)
+    }
+    apply_filter(compact, f, mut local)
+    let absolute: Vec<bool> = []
+    for _ in 0..nrows {
+        absolute.push(false)
+    }
+    for k in 0..selected.len() {
+        if local[k] {
+            absolute[selected[k]] = true
+        }
+    }
+    let local_builder = arrow.BooleanBuilder.with_capacity(local.len())
+    for m in local {
+        local_builder.append(m)
+    }
+    let abs_builder = arrow.BooleanBuilder.with_capacity(absolute.len())
+    for m in absolute {
+        abs_builder.append(m)
+    }
+    let local_arr: arrow.BooleanArray = match local_builder.finish() {
+        .Boolean(x) => x,
+        _ => fail .InvalidPage,
+    }
+    let abs_arr: arrow.BooleanArray = match abs_builder.finish() {
+        .Boolean(x) => x,
+        _ => fail .InvalidPage,
+    }
+    let local_view = local_arr.view()
+    let abs_view = abs_arr.view()
+    let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())
+    for c in 0..nodes.len() {
+        if c == f.column {
+            let filtered: arrow.Array = try {
+                arrow.filter_array(compact, local_view)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            cols.push(move filtered)
+        } else {
+            let cm: ColumnMeta = meta.row_groups[rg].columns[c].clone()
+            let ld: LeafData = decode_entries(
+                chunk_bytes(file, cm)?,
+                cm.num_values.to_u64(),
+                leaf_plans[c],
+                cm.codec,
+                mut level_scratch,
+                [],
+            )?
+            let full: arrow.Array = build_flat_leaf(nodes[c], move ld, leaf_plans[c].phys_type)?
+            let filtered: arrow.Array = try {
+                arrow.filter_array(full, abs_view)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            cols.push(move filtered)
+        }
+    }
+    try {
+        arrow.RecordBatch.new(schema, cols)?
+    } catch {
+        _ => fail .RowCountMismatch,
+    }
+}
+
 /// Read a Parquet file and keep exactly the rows matching every filter.
 ///
 /// Row groups are pruned first with statistics, page indexes and bloom
-/// filters, then the decoded rows are filtered.
+/// filters. For flat schemas with one filter, non-matching pages of the
+/// filter column are skipped during decode; decoded rows are filtered after.
 pub fn decode_file_filtered_rows(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
-    let (schema, groups) = decode_file_filtered(file, filters)?
-    let out: Vec<arrow.RecordBatch> = Vec.with_capacity(groups.len())
-    for g in groups {
-        let kept: arrow.RecordBatch = filter_batch_rows(g, filters)?
+    let meta: FileMetadata = read_file_metadata(file)?
+    let (schema, nodes, leaf_plans) = plan_schema(meta)?
+    let out: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
+    for rg in 0..meta.row_groups.len() {
+        if !row_group_may_match(file, meta, rg, filters) {
+            continue
+        }
+        let batch: arrow.RecordBatch = if filters.len() == 1 && all_flat(nodes.view_of()) {
+            let mask: Vec<bool> = page_mask_for(file, meta, rg, filters[0])
+            if mask.is_empty() {
+                decode_row_group_nested(file, meta, rg, schema.clone(), nodes.view_of(), leaf_plans.view_of())?
+            } else {
+                decode_row_group_flat_filtered(
+                    file,
+                    meta,
+                    rg,
+                    schema.clone(),
+                    nodes.view_of(),
+                    leaf_plans.view_of(),
+                    filters[0],
+                    mask,
+                )?
+            }
+        } else {
+            decode_row_group_nested(file, meta, rg, schema.clone(), nodes.view_of(), leaf_plans.view_of())?
+        }
+        let kept: arrow.RecordBatch = filter_batch_rows(batch, filters)?
         if kept.num_rows() > 0 {
             out.push(move kept)
         }

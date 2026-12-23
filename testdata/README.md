@@ -87,3 +87,14 @@ t = pa.table({'x': pa.array(range(1000), pa.int64())})
 pq.write_table(t, 'testdata/bloom_pyarrow.parquet',
                bloom_filter_options={'x': {'ndv': 1000, 'fpp': 0.01}})
 ```
+
+`multipage.parquet` is a 10,000-row Int64 column written with small data pages
+and a page index, used by the page-skipping tests:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({'x': pa.array(range(10_000), pa.int64())})
+pq.write_table(t, 'testdata/multipage.parquet', use_dictionary=False,
+               compression='NONE', data_page_version='1.0',
+               data_page_size=1024, write_page_index=True)
+```

@@ -47,6 +47,8 @@ writes whole columns.
     and bloom filters (`read_bloom_filter`, `bloom_can_match`).
   - `decode_file_filtered` prunes whole row groups with column statistics,
     page indexes and bloom filters before decoding them.
+  - For flat schemas with one filter, `decode_file_filtered_rows` also skips
+    non-matching pages of the filter column while decoding.
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.

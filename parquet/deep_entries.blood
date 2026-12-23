@@ -21,6 +21,7 @@ priv fn decode_entries(
     plan: LeafPlan,
     codec: parquet.CompressionCodec,
     mut level_scratch: Vec<u32>,
+    page_mask: [bool],
 ) -> LeafData fails { quiver.Error } {
     let keep_defs: bool = !plan.direct
     let pt: parquet.PhysicalType = plan.phys_type
@@ -54,6 +55,8 @@ priv fn decode_entries(
     let seen: u64 = 0
     let pos: u64 = 0
     let null_count: u64 = 0
+    let page_idx: u64 = 0
+    let kept_entries: u64 = 0
     while seen < total_values {
         let (ph, body_off) = parse_page_header(chunk, pos)?
         let comp: u64 = ph.compressed_page_size.to_u64()
@@ -77,6 +80,13 @@ priv fn decode_entries(
         if nvals == 0 || nvals > total_values - seen {
             fail .InvalidPage
         }
+        let keep_page: bool = page_mask.is_empty() || (page_idx < page_mask.len() && page_mask[page_idx])
+        page_idx += 1
+        if !keep_page {
+            seen += nvals
+            continue
+        }
+        kept_entries += nvals
         // Levels: V1 levels sit inside the page body (compressed with it);
         // V2 levels are always uncompressed at the front of the body.
         let v1_owned: std.bytes.Bytes = if !is_v2 && codec != .Uncompressed {
@@ -439,7 +449,7 @@ priv fn decode_entries(
         offsets: move offsets,
         bool_values: move bool_values,
         validity: validity.finish(),
-        entries: total_values,
+        entries: kept_entries,
         null_count: null_count,
     }
 }

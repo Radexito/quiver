@@ -139,3 +139,45 @@ test "filtered rows read matches string predicates" {
         }
     }
 }
+
+test "multi-page fixture skips pages but keeps every match" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/multipage.parquet")?
+        let meta: FileMetadata = read_file_metadata(data)?
+        let cm: ColumnMeta = meta.row_groups[0].columns[0].clone()
+        let oi: OffsetIndex = read_offset_index(data, cm)?
+        assert oi.page_locations.len() >= 3
+
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 5000 } })
+        let mask: Vec<bool> = page_mask_for(data, meta, 0, filters[0])
+        assert mask.len() == oi.page_locations.len()
+        let kept_pages: u64 = 0
+        for m in mask {
+            if m {
+                kept_pages += 1
+            }
+        }
+        assert kept_pages < oi.page_locations.len()
+
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let total: u64 = 0
+        for b in rows {
+            total += b.num_rows()
+        }
+        assert total == 1
+        match rows[0].column(0) {
+            .Primitive(p) => assert p.i64_at(0) == 5000,
+            _ => assert false,
+        }
+
+        filters.clear()
+        filters.push(Filter { column: 0, op: .Gt, value: .Int { v: 9000 } })
+        let (_, many) = decode_file_filtered_rows(data, filters)?
+        let got: u64 = 0
+        for b in many {
+            got += b.num_rows()
+        }
+        assert got == 999
+    }
+}
