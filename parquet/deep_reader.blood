@@ -26,15 +26,14 @@ fn IndexSel.is_identity(s: IndexSel) -> bool {
     s.list.is_empty()
 }
 
-/// Positions in `ids` where a parent slot starts.
-priv fn slot_starts(ids: IndexSel, reps: [u32], parent_depth: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
+/// Fill `out` with the positions in `ids` where a parent slot starts.
+priv fn slot_starts_into(ids: IndexSel, reps: [u32], parent_depth: u64, mut out: Vec<u64>) {
+    out.clear()
     for pos in 0..ids.len() {
         if pos == 0 || reps.is_empty() || reps[ids.at(pos)].to_u64() <= parent_depth {
             out.push(pos)
         }
     }
-    out
 }
 
 /// Null buffer for `slots`, present when a definition level reaches `present`.
@@ -198,8 +197,15 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
 }
 
 /// Drop empty/null list markers before descending into list elements.
-priv fn filter_elements(move ids: IndexSel, ld: LeafData, parent_depth: u64, d: u64, level: u64) -> IndexSel {
-    let starts: Vec<u64> = slot_starts(ids, ld.reps.view_of(), parent_depth)
+priv fn filter_elements(
+    move ids: IndexSel,
+    ld: LeafData,
+    parent_depth: u64,
+    d: u64,
+    level: u64,
+    mut starts: Vec<u64>,
+) -> IndexSel {
+    slot_starts_into(ids, ld.reps.view_of(), parent_depth, mut starts)
     let next: u64 = 0
     let has_marker: bool = for pos in 0..ids.len() {
         let i: u64 = ids.at(pos)
@@ -217,7 +223,7 @@ priv fn filter_elements(move ids: IndexSel, ld: LeafData, parent_depth: u64, d: 
     if !has_marker {
         return ids
     }
-    let kept: Vec<u64> = []
+    let kept: Vec<u64> = Vec.with_capacity(ids.len())
     next = 0
     for pos in 0..ids.len() {
         let i: u64 = ids.at(pos)
@@ -240,8 +246,9 @@ priv fn slot_nulls(
     slots: u64,
     parent_depth: u64,
     level: u64,
+    mut starts: Vec<u64>,
 ) -> arrow.NullBuffer fails { quiver.Error } {
-    let starts: Vec<u64> = slot_starts(ids, ld.reps.view_of(), parent_depth)
+    slot_starts_into(ids, ld.reps.view_of(), parent_depth, mut starts)
     if starts.len() != slots {
         fail .UnsupportedSchema
     }
@@ -358,9 +365,10 @@ priv fn build_flat_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalT
 priv fn assemble_node(
     node: PlanNode,
     mut leaves: [LeafData],
-    indices: [IndexSel],
+    mut indices: [IndexSel],
     slots: u64,
     parent_depth: u64,
+    mut starts: Vec<u64>,
 ) -> arrow.Array fails { quiver.Error } {
     match node.kind {
         .Leaf { phys_type } => {
@@ -374,12 +382,13 @@ priv fn assemble_node(
                 slots,
                 parent_depth,
                 node.def_level,
+                mut starts,
             )?
             let cols: Vec<arrow.Array> = Vec.with_capacity(children.len())
             for i in 0..children.len() {
                 let off: u64 = children[i].leaf_start - node.leaf_start
                 let cnt: u64 = children[i].leaf_count
-                cols.push(move assemble_node(children[i], mut leaves, indices[off..off + cnt], slots, parent_depth)?)
+                cols.push(move assemble_node(children[i], mut leaves, mut indices[off..off + cnt], slots, parent_depth, mut starts)?)
             }
             let fields: Vec<arrow.Field> = Vec.with_capacity(children.len())
             for c in children {
@@ -397,7 +406,7 @@ priv fn assemble_node(
             let (offsets, nulls, elems, child_indices) = {
                 let ld: LeafData = leaves[node.leaf_start]
                 let ids0: IndexSel = indices[0]
-                let starts: Vec<u64> = slot_starts(ids0, ld.reps.view_of(), parent_depth)
+                slot_starts_into(ids0, ld.reps.view_of(), parent_depth, mut starts)
                 if starts.len() != slots {
                     fail .ColumnCountMismatch
                 }
@@ -421,11 +430,11 @@ priv fn assemble_node(
                 let child_indices: Vec<IndexSel> = Vec.with_capacity(indices.len())
                 for k in 0..indices.len() {
                     let sub: LeafData = leaves[node.leaf_start + k]
-                    child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level))
+                    child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level, mut starts))
                 }
                 (move offsets, nulls, elems, move child_indices)
             }
-            let child: arrow.Array = assemble_node(item[0], mut leaves, child_indices.view_of(), elems, d)?
+            let child: arrow.Array = assemble_node(item[0], mut leaves, mut child_indices, elems, d, mut starts)?
             let item_field: arrow.Field = item[0].field.clone()
             let la: arrow.ListArray = try {
                 arrow.ListArray.from_parts(
@@ -464,6 +473,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
         let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
         let all: Vec<IndexSel> = Vec.with_capacity(leaf_plans.len())
         let level_scratch: Vec<u32> = []
+        let starts: Vec<u64> = []
         for c in 0..leaf_plans.len() {
             let cm: ColumnMeta = meta.row_groups[rg].columns[c]
             let start_i: i64 = match cm.dictionary_page_offset {
@@ -495,7 +505,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
                 let ld: LeafData = std.mem.replace(mut leaves[off], LeafData.empty())
                 cols.push(move build_flat_leaf(nodes[i], move ld, leaf_pt(nodes[i])?)?)
             } else {
-                cols.push(move assemble_node(nodes[i], mut leaves, all[off..off + cnt], nrows, 0)?)
+                cols.push(move assemble_node(nodes[i], mut leaves, mut all[off..off + cnt], nrows, 0, mut starts)?)
             }
         }
         let batch: arrow.RecordBatch = try {
