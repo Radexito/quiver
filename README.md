@@ -28,6 +28,7 @@ writes whole columns.
     levels (Dremel shredding).
   - Arrow `Dictionary` columns become Parquet dictionary pages with
     RLE_DICTIONARY codes.
+  - Low-cardinality plain columns are dictionary-encoded automatically.
   - Per-column statistics (min/max/null count) and `TYPE_DEFINED_ORDER`
     column orders, so readers can prune row groups.
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested

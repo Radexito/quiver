@@ -111,6 +111,122 @@ fn LeafWriter.push_entry(mut w: LeafWriter, rep: u64, def: u64) {
     w.entries += 1
 }
 
+/// Try to dictionary-encode a plain leaf. Returns true when it switched.
+///
+/// The dictionary is only kept when it is small: at most half as many distinct
+/// values as entries.
+priv fn LeafWriter.try_dictionary(mut w: LeafWriter, spec: LeafSpec) -> bool {
+    if w.dict_set || w.entries < 64 {
+        return false
+    }
+    if spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray {
+        return false
+    }
+    if spec.phys_type == .ByteArray {
+        return w.try_dictionary_bytes(spec)
+    }
+    let width: u64 = if spec.phys_type == .Int64 || spec.phys_type == .Double { 8 } else { 4 }
+    let seen: Map<u64, u32> = Map.new()
+    let codes: Vec<u32> = Vec.with_capacity(w.entries)
+    let dict: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.entries * width / 4)
+    let nvalid: u64 = 0
+    for i in 0..w.entries {
+        if spec.max_def > 0 && w.defs[i].to_u64() != spec.max_def {
+            continue
+        }
+        let key: u64 = if width == 4 {
+            std.bytes.load_u32_le(w.values.view_of(), nvalid * 4).to_u64()
+        } else {
+            std.bytes.load_u64_le(w.values.view_of(), nvalid * 8)
+        }
+        nvalid += 1
+        let code: u32 = match seen.lookup(key) {
+            .Some(c) => c,
+            .None => {
+                let c: u32 = dict.len().to_u32() / width.to_u32()
+                if width == 4 {
+                    dict.push_u32_le(key.to_u32())
+                } else {
+                    dict.push_u64_le(key)
+                }
+                seen.insert(key, c)
+                c
+            },
+        }
+        codes.push(code)
+        if nvalid == 16 && seen.len() == 16 {
+            return false
+        }
+        if nvalid >= 16 && seen.len() * 2 > nvalid {
+            return false
+        }
+    }
+    if nvalid == 0 || seen.len() == nvalid {
+        return false
+    }
+    w.codes = move codes
+    w.dict_values = move dict
+    w.dict_len = seen.len()
+    w.dict_set = true
+    w.values = std.bytes.Bytes.new()
+    true
+}
+
+/// Dictionary-encode a byte-array leaf.
+priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bool {
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let codes: Vec<u32> = Vec.with_capacity(w.entries)
+    let dict: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let nvalid: u64 = 0
+    let src: [u8] = w.values.view_of()
+    for i in 0..w.entries {
+        if spec.max_def > 0 && w.defs[i].to_u64() != spec.max_def {
+            continue
+        }
+        if pos > src.len() || src.len() - pos < 4 {
+            return false
+        }
+        let n: u64 = std.bytes.load_u32_le(src, pos).to_u64()
+        pos += 4
+        if n > src.len() - pos {
+            return false
+        }
+        let key: [u8] = src[pos..pos + n]
+        pos += n
+        nvalid += 1
+        // Map keeps insertion order, so the index is the code we assigned.
+        let code: u64 = match seen.index_of_slice_opt(key) {
+            .Some(c) => c,
+            .None => {
+                let c: u64 = seen.len()
+                let owned: Vec<u8> = std.slice.to_vec(key)
+                seen.insert(move owned, c.to_u32())
+                // Dictionary pages store byte arrays length-prefixed.
+                dict.push_u32_le(n.to_u32())
+                dict.push_bytes(key)
+                c
+            },
+        }
+        codes.push(code.to_u32())
+        if nvalid == 16 && seen.len() == 16 {
+            return false
+        }
+        if nvalid >= 16 && seen.len() * 2 > nvalid {
+            return false
+        }
+    }
+    if nvalid == 0 || seen.len() == nvalid {
+        return false
+    }
+    w.codes = move codes
+    w.dict_values = move dict
+    w.dict_len = seen.len()
+    w.dict_set = true
+    w.values = std.bytes.Bytes.new()
+    true
+}
+
 /// Parquet `Type` thrift code.
 priv fn physical_code(pt: parquet.PhysicalType) -> i32 {
     match pt {
@@ -454,6 +570,7 @@ priv fn encode_row_group(
     for lw in move leaves {
         let entries: u64 = lw.entries
         let stats: EncodedStats = compute_stats(lw, specs[c])
+        let _ = lw.try_dictionary(specs[c])
         let pages: EncodedPages = encode_pages(move lw, specs[c], options.page_version == .V2)
         let chunk_start: u64 = out.len()
         let dict_offset: Option<u64> = if pages.dict_len > 0 {
@@ -1100,7 +1217,7 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPa
         }
     }
     let dict_len: u64 = lw.dict_len
-    if spec.is_dict && dict_len > 0 {
+    if dict_len > 0 {
         let width: u64 = bit_width(dict_len - 1)
         let enc: std.bytes.Bytes = encode_levels(lw.codes.view_of(), width)
         body.push_byte(width.to_u8())

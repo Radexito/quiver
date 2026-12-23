@@ -123,3 +123,50 @@ test "parquet writer rejects empty schemas and unsupported types" {
     assert physical_type_of(.List { item: Box.new(arrow.Field.new("x", .Int64, true)) }) == .None
     assert physical_type_of(.Struct { fields: [] }) == .None
 }
+
+test "parquet writer dictionary-encodes low cardinality columns" {
+    let b = arrow.Int64Builder.with_capacity(1000)
+    let s = arrow.StringBuilder.with_capacity(1000, 4000)
+    for i in 0..1000 {
+        b.append((i % 5).to_i64())
+        s.append(if i % 3 == 0 { "alpha" } else if i % 3 == 1 { "beta" } else { "gamma" })?
+    }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("n", .Int64, false),
+        arrow.Field.new("s", .Utf8, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish(), s.finish()])?
+    let bytes: Vec<u8> = encode(schema.clone(), [batch])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_page_offset is .Some(_)
+    assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.dictionary_page_offset is .Some(_)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.len() == 1000
+            assert p.i64_at(0) == 0 && p.i64_at(6) == 1 && p.i64_at(999) == 4
+        },
+        _ => assert false,
+    }
+    match batches[0].column(1) {
+        .Binary(a) => {
+            assert a.get_str(0)? == .Some("alpha")
+            assert a.get_str(1)? == .Some("beta")
+            assert a.get_str(2)? == .Some("gamma")
+        },
+        _ => assert false,
+    }
+}
+
+test "parquet writer keeps plain encoding for high cardinality columns" {
+    let u = arrow.Int64Builder.with_capacity(1000)
+    for i in 0..1000 {
+        u.append(i.to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("u", .Int64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [u.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_page_offset is .None
+}
