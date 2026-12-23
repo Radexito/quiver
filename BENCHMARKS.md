@@ -5,19 +5,24 @@ Run with `.tools/blood/blood bench --samples 10`.
 
 | Benchmark | median | min |
 |---|---|---|
-| `bench_encode_flat` (20k rows, i64/f64/str/bool) | 6.50 ms | 2.06 ms |
-| `bench_decode_flat` (same data) | 0.33 ms | 0.31 ms |
-| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 1.83 ms | 1.74 ms |
-| `bench_decode_nested` (same data) | 0.42 ms | 0.37 ms |
+| `bench_encode_flat` (20k rows, i64/f64/str/bool) | 0.83 ms | 0.60 ms |
+| `bench_decode_flat` (same data) | 0.51 ms | 0.40 ms |
+| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 2.31 ms | 1.84 ms |
+| `bench_decode_nested` (same data) | 0.58 ms | 0.53 ms |
 
 Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
 moving leaf buffers, 0.70 / 0.86 after range-or-list selections, and
 0.33 / 0.42 after removing the V1 tail copy and preallocating level and value
 buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
 
-Encode medians are noisy on this shared machine; the best observed minimum
-improved from 2.69 / 2.24 ms to 2.06 / 1.74 ms after column-major emission and
-dropping a body copy for uncompressed pages.
+Decode medians move with machine load (0.33 to 0.52 ms across runs); the
+numbers above are one run, the minimum is the steadier figure.
+
+Encode improved a lot on flat data: a bulk-append fast path for flat primitive
+leaves (no per-row dispatch, whole value spans copied at once) took
+`bench_encode_flat` from 6.50 ms median / 2.06 ms min to 0.83 ms / 0.60 ms, with
+allocs 253 -> 165 and heap 5.20 -> 3.52 MB. Nested encode still uses the general
+per-slot path.
 
 For context, pyarrow 27 (the C++ reference implementation) on the same machine
 reads the equivalent uncompressed PLAIN files in about 0.21 ms (flat) and

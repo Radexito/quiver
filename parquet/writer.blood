@@ -355,8 +355,11 @@ priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64
     }
     for c in 0..roots.len() {
         let col: view arrow.Array = batch.column(c)
-        for row in 0..batch.num_rows() {
-            emit_array(col, row, roots[c], 0, 0, mut leaves)?
+        match roots[c] {
+            .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
+            _ => for row in 0..batch.num_rows() {
+                emit_array(col, row, roots[c], 0, 0, mut leaves)?
+            },
         }
     }
     (leaves[leaf_idx].reps.clone(), leaves[leaf_idx].defs.clone())
@@ -420,8 +423,11 @@ priv fn encode_row_group(
     }
     for c in 0..roots.len() {
         let col: view arrow.Array = batch.column(c)
-        for row in 0..batch.num_rows() {
-            emit_array(col, row, roots[c], 0, 0, mut leaves)?
+        match roots[c] {
+            .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
+            _ => for row in 0..batch.num_rows() {
+                emit_array(col, row, roots[c], 0, 0, mut leaves)?
+            },
         }
     }
     let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
@@ -501,6 +507,91 @@ priv fn encode_row_group(
     rg.i64_field(3, batch.num_rows().to_i64())
     rg.stop()
     rg.into_bytes()
+}
+
+/// Parquet width for an Arrow type whose values can be copied verbatim.
+priv fn bulk_width(dt: arrow.DataType) -> Option<u64> {
+    match dt {
+        .Int32 | .UInt32 | .Float32 | .Date32 | .Time32 { unit: .Millisecond } => .Some(4),
+        .Int64 | .UInt64 | .Float64 | .Duration { .. } | .Time64 { .. } => .Some(8),
+        .Timestamp { unit, .. } => if unit == .Second { .None } else { .Some(8) },
+        _ => .None,
+    }
+}
+
+/// Bulk-append a flat leaf column: no repetition, one entry per row.
+priv fn emit_flat_leaf(
+    arr: arrow.Array,
+    node: Emit,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    let leaf_id: u64 = match node {
+        .Leaf { leaf_id, .. } => leaf_id,
+        _ => fail .UnsupportedSchema,
+    }
+    let nullable: bool = match node {
+        .Leaf { nullable, .. } => nullable,
+        _ => false,
+    }
+    let pt: parquet.PhysicalType = leaf_physical(node)?
+    let def_max: u32 = if nullable { 1 } else { 0 }
+    let n: u64 = arr.len()
+    if arr is .Dictionary(_) {
+        for row in 0..n {
+            emit_array(arr, row, node, 0, 0, mut leaves)?
+        }
+        return
+    }
+    leaves[leaf_id].entries += n
+    if arr.null_count() == 0 {
+        if def_max > 0 {
+            for _ in 0..n {
+                leaves[leaf_id].defs.push(def_max)
+            }
+        }
+        match arr {
+            .Primitive(a) => {
+                let width: Option<u64> = if pt == .Int96 { .None } else { bulk_width(a.data_type()) }
+                match width {
+                    .Some(w) => {
+                        let off: u64 = a.offset()
+                        let raw: [u8] = a.raw_values()
+                        leaves[leaf_id].values.push_bytes(raw[off * w..(off + n) * w])
+                    },
+                    .None => for i in 0..n {
+                        if pt == .Int96 {
+                            push_int96(mut leaves[leaf_id].values, a.i64_at(i))
+                        } else {
+                            push_primitive_value(a, i, mut leaves[leaf_id])?
+                        }
+                    },
+                }
+            },
+            .Boolean(a) => {
+                leaves[leaf_id].bool_bits.push_bits_from(a.values_bytes(), a.offset(), n)
+            },
+            .Binary(a) => for i in 0..n {
+                let xs: [u8] = a.bytes_at(i)
+                if xs.len() > 4_294_967_295 {
+                    fail .ValueTooLarge
+                }
+                leaves[leaf_id].values.push_u32_le(xs.len().to_u32())
+                leaves[leaf_id].values.push_bytes(xs)
+            },
+            .FixedSizeBinary(a) => for i in 0..n {
+                leaves[leaf_id].values.push_bytes(a.bytes_at(i))
+            },
+            _ => fail .UnsupportedType,
+        }
+        return
+    }
+    for i in 0..n {
+        let valid: bool = arr.is_valid(i)
+        leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
+        if valid {
+            append_plain_value(arr, i, pt, mut leaves[leaf_id])?
+        }
+    }
 }
 
 /// Emit the level entries for one Arrow slot of a nested column.

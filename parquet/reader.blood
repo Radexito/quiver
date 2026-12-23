@@ -170,6 +170,18 @@ fn BitSink.push_bits(mut s: BitSink, src: [u8], count: u64) {
     }
 }
 
+/// Append `count` bits starting at bit `from`, copying whole bytes when aligned.
+fn BitSink.push_bits_from(mut s: BitSink, src: [u8], from: u64, count: u64) {
+    if s.n == 0 && from % 8 == 0 && count % 8 == 0 {
+        let start: u64 = from / 8
+        s.bytes.push_bytes(src[start..start + count / 8])
+        return
+    }
+    for i in 0..count {
+        s.push(get_bit(src, from + i))
+    }
+}
+
 fn BitSink.finish(move s: BitSink) -> std.bytes.Bytes {
     if s.n > 0 {
         s.bytes.push_byte(s.acc.to_u8())
