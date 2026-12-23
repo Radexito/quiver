@@ -1,0 +1,171 @@
+namespace quiver.parquet
+
+/// The eight odd 32-bit salt constants of the split block bloom filter.
+priv const BLOOM_SALT: [u32; 8] = [
+    0x47b6137b,
+    0x44974d91,
+    0x8824ad5b,
+    0xa2b7289d,
+    0x705495c7,
+    0x2df1424b,
+    0x9efc4947,
+    0x5c6bfb31,
+]
+
+/// Maximum number of 256-bit blocks a filter will use (8 MiB).
+priv const BLOOM_MAX_BLOCKS: u64 = 1 << 20
+
+/// A split block bloom filter: 256-bit blocks of eight 32-bit words.
+pub struct BloomFilter {
+    priv words: Vec<u32>
+    priv blocks: u64
+}
+
+/// Size a filter for `ndv` distinct values at about ten bits per value.
+pub fn BloomFilter.with_capacity(ndv: u64) -> BloomFilter {
+    let need_bytes: u64 = (ndv * 10 + 7) / 8
+    let blocks: u64 = 1
+    while blocks * 32 < need_bytes && blocks < BLOOM_MAX_BLOCKS {
+        blocks <<= 1
+    }
+    let words: Vec<u32> = Vec.with_capacity(blocks * 8)
+    for _ in 0..(blocks * 8) {
+        words.push(0)
+    }
+    BloomFilter { words: move words, blocks: blocks }
+}
+
+pub fn BloomFilter.blocks(b: BloomFilter) -> u64 {
+    b.blocks
+}
+
+/// Insert one value's hash.
+@overflow(wrap)
+pub fn BloomFilter.insert(mut b: BloomFilter, value: [u8]) {
+    let h: u64 = std.hash.xxh64(value, 0)
+    let x: u32 = h.to_u32()
+    let block: u64 = ((h >> 32) * b.blocks) >> 32
+    let base: u64 = block * 8
+    for i in 0..8 {
+        let y: u32 = x.wrapping_mul(BLOOM_SALT[i])
+        let bit: u32 = y >> 27
+        b.words[base + i] |= 1 << bit
+    }
+}
+
+/// Whether the value may be present (never a false negative).
+@overflow(wrap)
+pub fn BloomFilter.may_contain(b: BloomFilter, value: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(value, 0)
+    let x: u32 = h.to_u32()
+    let block: u64 = ((h >> 32) * b.blocks) >> 32
+    let base: u64 = block * 8
+    for i in 0..8 {
+        let y: u32 = x.wrapping_mul(BLOOM_SALT[i])
+        let bit: u32 = y >> 27
+        if (b.words[base + i] & (1 << bit)) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Thrift `BloomFilterHeader`.
+priv fn encode_bloom_header(num_bytes: u64) -> std.bytes.Bytes {
+    let algorithm = CompactWriter.new()
+    let alg_inner = CompactWriter.new()
+    alg_inner.stop()
+    algorithm.struct_field(1, alg_inner.into_bytes())
+    algorithm.stop()
+    let hash = CompactWriter.new()
+    let hash_inner = CompactWriter.new()
+    hash_inner.stop()
+    hash.struct_field(1, hash_inner.into_bytes())
+    hash.stop()
+    let compression = CompactWriter.new()
+    let comp_inner = CompactWriter.new()
+    comp_inner.stop()
+    compression.struct_field(1, comp_inner.into_bytes())
+    compression.stop()
+    let h = CompactWriter.new()
+    h.i32_field(1, num_bytes.to_i32())
+    h.struct_field(2, algorithm.into_bytes())
+    h.struct_field(3, hash.into_bytes())
+    h.struct_field(4, compression.into_bytes())
+    h.stop()
+    h.into_bytes()
+}
+
+/// The serialized header followed by the bitset.
+pub fn BloomFilter.to_bytes(b: BloomFilter) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = encode_bloom_header(b.blocks * 32)
+    for w in b.words {
+        out.push_u32_le(w)
+    }
+    out
+}
+
+/// A bloom filter located in a file, re-read per check.
+@derive(Copy)
+pub struct BloomFilterRef {
+    priv start: u64
+    priv blocks: u64
+}
+
+/// Locate a column chunk's bloom filter, if the footer records one.
+pub fn read_bloom_filter(file: [u8], cm: ColumnMeta) -> Option<BloomFilterRef> fails { quiver.Error } {
+    let offset: i64 = match cm.bloom_filter_offset {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if offset < 0 {
+        fail .InvalidPage
+    }
+    let start: u64 = offset.to_u64()
+    if start >= file.len() {
+        fail .Truncated
+    }
+    let r = CompactReader.new(start, file.len())
+    let num_bytes: i32 = 0
+    let has_num_bytes: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(file, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            break
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            num_bytes = read_i32(file, mut r)?
+            has_num_bytes = true
+        } else {
+            skip_field(file, mut r, fh.wire_type, 1)?
+        }
+    }
+    if !has_num_bytes || num_bytes <= 0 || num_bytes % 32 != 0 {
+        fail .InvalidPage
+    }
+    let bitset: u64 = num_bytes.to_u64()
+    let at: u64 = r.pos
+    if at > file.len() || bitset > file.len() - at {
+        fail .Truncated
+    }
+    .Some(BloomFilterRef { start: at, blocks: bitset / 32 })
+}
+
+/// Whether the bloom filter may contain `value`.
+@overflow(wrap)
+pub fn bloom_can_match(bf: BloomFilterRef, file: [u8], value: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(value, 0)
+    let x: u32 = h.to_u32()
+    let block: u64 = ((h >> 32) * bf.blocks) >> 32
+    let base: u64 = bf.start + block * 32
+    for i in 0..8 {
+        let y: u32 = x.wrapping_mul(BLOOM_SALT[i])
+        let bit: u32 = y >> 27
+        let word: u32 = std.bytes.load_u32_le(file, base + i * 4)
+        if (word & (1 << bit)) == 0 {
+            return false
+        }
+    }
+    true
+}

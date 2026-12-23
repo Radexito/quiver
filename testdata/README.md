@@ -77,3 +77,13 @@ pq.write_table(t, 'testdata/encodings.parquet', use_dictionary=False,
                use_byte_stream_split=['f', 'g'],
                data_page_version='1.0')
 ```
+
+`bloom_pyarrow.parquet` holds an Int64 column `0..999` with a pyarrow-written
+bloom filter, used to cross-check Quiver's split-block bloom filter:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({'x': pa.array(range(1000), pa.int64())})
+pq.write_table(t, 'testdata/bloom_pyarrow.parquet',
+               bloom_filter_options={'x': {'ndv': 1000, 'fpp': 0.01}})
+```

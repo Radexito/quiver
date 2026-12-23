@@ -33,6 +33,7 @@ writes whole columns.
     column orders, so readers can prune row groups.
   - Page indexes: a `ColumnIndex` (per-page min/max/null counts) and an
     `OffsetIndex` (page locations), recorded in the footer.
+  - Optional split-block bloom filters (`Options { bloom_filter: true }`).
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
   List/Struct schemas.
   - Quiver's own footer parser (`read_file_metadata`).
@@ -42,7 +43,8 @@ writes whole columns.
   - Reads INT96 timestamps and FIXED_LEN_BYTE_ARRAY values.
   - Decodes Snappy, Gzip and Zstd compressed pages.
   - Rebuilds nested arrays from repetition/definition levels.
-  - Reads back the page indexes for page-level pruning (`page_can_match`).
+  - Reads back the page indexes for page-level pruning (`page_can_match`)
+    and bloom filters (`read_bloom_filter`, `bloom_can_match`).
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.
@@ -104,4 +106,3 @@ are pinned in `package.lock`.
   no Arrow dictionary logical type.
 - Nested columns cover List and Struct; there is no Map or Union in Arrow's
   package.
-- Bloom filters are not read or written.

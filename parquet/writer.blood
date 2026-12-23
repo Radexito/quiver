@@ -30,6 +30,7 @@ pub struct Options {
     pub int96_timestamps: bool = false
     pub page_version: PageVersion = .V1
     pub dictionary: DictionaryMode = .Auto
+    pub bloom_filter: bool = false
 }
 
 /// Nanoseconds in one Julian day.
@@ -97,6 +98,8 @@ struct ChunkInfo {
     page_len: u64
     entries: u64
     stats: EncodedStats
+    bloom_bytes: std.bytes.Bytes
+    bloom_at: Option<(u64, u64)>
 }
 
 /// One written row group.
@@ -618,6 +621,11 @@ priv fn encode_row_group(
     for lw in move leaves {
         let entries: u64 = lw.entries
         let stats: EncodedStats = compute_stats(lw, specs[c])
+        let bloom_bytes: std.bytes.Bytes = if options.bloom_filter {
+            build_bloom(lw, specs[c]) ?? std.bytes.Bytes.new()
+        } else {
+            std.bytes.Bytes.new()
+        }
         if options.dictionary == .Auto {
             let _ = lw.try_dictionary(specs[c])
         }
@@ -685,8 +693,19 @@ priv fn encode_row_group(
             page_len: page_len,
             entries: entries,
             stats: move stats,
+            bloom_bytes: move bloom_bytes,
+            bloom_at: .None,
         })
         c += 1
+    }
+    // Bloom filters sit between row groups, as the format allows.
+    for i in 0..chunks.len() {
+        if chunks[i].bloom_bytes.len() > 0 {
+            let at: u64 = out.len()
+            out.push_bytes(chunks[i].bloom_bytes.view_of())
+            chunks[i].bloom_at = .Some((at, chunks[i].bloom_bytes.len()))
+            chunks[i].bloom_bytes.clear()
+        }
     }
     GroupInfo {
         chunks: move chunks,
@@ -1364,6 +1383,49 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPa
     }
 }
 
+/// Build a bloom filter over a leaf's plain values, or None for types
+/// without one.
+priv fn build_bloom(lw: LeafWriter, spec: LeafSpec) -> Option<std.bytes.Bytes> {
+    if spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray {
+        return .None
+    }
+    let bf = BloomFilter.with_capacity(lw.entries)
+    if spec.phys_type == .ByteArray {
+        let src: [u8] = lw.values.view_of()
+        let pos: u64 = 0
+        for i in 0..lw.entries {
+            if spec.max_def > 0 && lw.defs[i].to_u64() != spec.max_def {
+                continue
+            }
+            if pos > src.len() || src.len() - pos < 4 {
+                return .None
+            }
+            let n: u64 = std.bytes.load_u32_le(src, pos).to_u64()
+            pos += 4
+            if n > src.len() - pos {
+                return .None
+            }
+            bf.insert(src[pos..pos + n])
+            pos += n
+        }
+    } else {
+        let width: u64 = value_width(spec.phys_type, spec.type_length.to_u64())
+        let src: [u8] = lw.values.view_of()
+        let vi: u64 = 0
+        for i in 0..lw.entries {
+            if spec.max_def > 0 && lw.defs[i].to_u64() != spec.max_def {
+                continue
+            }
+            if width == 0 || vi * width + width > src.len() {
+                return .None
+            }
+            bf.insert(src[vi * width..vi * width + width])
+            vi += 1
+        }
+    }
+    .Some(bf.to_bytes())
+}
+
 /// Column statistics for the footer.
 struct EncodedStats {
     null_count: i64
@@ -1699,6 +1761,13 @@ priv fn encode_column_chunk(
         .None => {},
     }
     cm.struct_field(12, encode_statistics(chunk.stats))
+    match chunk.bloom_at {
+        .Some((at, len)) => {
+            cm.i64_field(14, at.to_i64())
+            cm.i32_field(15, len.to_i32())
+        },
+        .None => {},
+    }
     cm.stop()
     let cc = CompactWriter.new()
     cc.i64_field(2, chunk.chunk_start.to_i64())

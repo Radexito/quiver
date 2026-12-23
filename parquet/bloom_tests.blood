@@ -1,0 +1,86 @@
+namespace quiver.parquet
+
+test "split block bloom filter has no false negatives" {
+    let bf = BloomFilter.with_capacity(100)
+    for i in 0..100 {
+        let v = std.bytes.Bytes.new()
+        v.push_u64_le(i)
+        bf.insert(v.view_of())
+    }
+    for i in 0..100 {
+        let v = std.bytes.Bytes.new()
+        v.push_u64_le(i)
+        assert bf.may_contain(v.view_of())
+    }
+    let false_positives: u64 = 0
+    for i in 1000..1100 {
+        let v = std.bytes.Bytes.new()
+        v.push_u64_le(i)
+        if bf.may_contain(v.view_of()) {
+            false_positives += 1
+        }
+    }
+    assert false_positives < 15
+}
+
+test "parquet writer records bloom filters" {
+    let b = arrow.Int64Builder.new()
+    for i in 0..100 {
+        b.append(i.to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { bloom_filter: true })?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let cm: ColumnMeta = meta.row_groups[0].columns[0]
+    assert cm.bloom_filter_offset is .Some(_)
+    assert cm.bloom_filter_length is .Some(_)
+    let bf: BloomFilterRef = match read_bloom_filter(bytes, cm)? {
+        .Some(x) => x,
+        .None => fail quiver.Error.InvalidPage,
+    }
+    let present = std.bytes.Bytes.new()
+    present.push_u64_le(42)
+    assert bloom_can_match(bf, bytes, present.view_of())
+    let absent = std.bytes.Bytes.new()
+    absent.push_u64_le(1_000_000)
+    assert !bloom_can_match(bf, bytes, absent.view_of())
+}
+
+test "parquet writer omits bloom filters by default" {
+    let b = arrow.Int64Builder.new()
+    b.append(1)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    assert meta.row_groups[0].columns[0].bloom_filter_offset is .None
+}
+
+test "quiver reads a pyarrow bloom filter" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/bloom_pyarrow.parquet")?
+        let meta: FileMetadata = read_file_metadata(data)?
+        let cm: ColumnMeta = meta.row_groups[0].columns[0]
+        let bf: BloomFilterRef = match read_bloom_filter(data, cm)? {
+            .Some(x) => x,
+            .None => fail quiver.Error.InvalidPage,
+        }
+        // Every inserted value must match.
+        for i in 0..1000 {
+            let v = std.bytes.Bytes.new()
+            v.push_u64_le(i)
+            assert bloom_can_match(bf, data, v.view_of())
+        }
+        // Absent values should mostly miss (1% FPP target).
+        let hits: u64 = 0
+        for i in 10_000..10_100 {
+            let v = std.bytes.Bytes.new()
+            v.push_u64_le(i)
+            if bloom_can_match(bf, data, v.view_of()) {
+                hits += 1
+            }
+        }
+        assert hits < 10
+    }
+}
