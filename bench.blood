@@ -1,0 +1,125 @@
+namespace quiver.bench
+
+priv fn flat_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("score", .Float64, true),
+        arrow.Field.new("name", .Utf8, true),
+        arrow.Field.new("flag", .Boolean, true),
+    ])
+    let ids = arrow.Int64Builder.with_capacity(rows)
+    let scores = arrow.Float64Builder.with_capacity(rows)
+    let names = arrow.StringBuilder.with_capacity(rows, rows * 8)
+    let flags = arrow.BooleanBuilder.with_capacity(rows)
+    for i in 0..rows {
+        ids.append(i.to_i64())
+        if i % 7 == 0 {
+            scores.append_null()
+        } else {
+            scores.append((i % 1000).to_f64() / 8.0)
+        }
+        names.append(if i % 11 == 0 { "row-with-a-longer-name" } else { "row" }) ?? { return .None }
+        flags.append(i % 3 == 0)
+    }
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [ids.finish(), scores.finish(), names.finish(), flags.finish()],
+    ) ?? { return .None }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_flat(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match flat_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 32)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_flat(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match flat_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
+
+priv fn nested_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let vals = arrow.Int64Builder.with_capacity(rows * 3)
+    let offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+    offsets.push_u32_le(0)
+    for i in 0..rows {
+        for k in 0..3 {
+            vals.append((i * 3 + k).to_i64())
+        }
+        offsets.push_u32_le(((i + 1) * 3).to_u32())
+    }
+    let list: arrow.ListArray = arrow.ListArray.from_parts(
+        arrow.Field.new("item", .Int64, true),
+        false,
+        arrow.Buffer.from_bytes(move offsets),
+        vals.finish(),
+        arrow.NullBuffer.none(rows),
+        0,
+        rows,
+    ) ?? { return .None }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("xs", .List { item: Box.new(arrow.Field.new("item", .Int64, true)) }, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.List(list)]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_nested(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match nested_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 24)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_nested(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match nested_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
