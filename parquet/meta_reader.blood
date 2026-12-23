@@ -17,7 +17,6 @@ pub struct SchemaElementMeta {
 }
 
 /// One column chunk's `ColumnMetaData` (the fields Quiver reads).
-@derive(Copy)
 pub struct ColumnMeta {
     pub phys_type: parquet.PhysicalType
     pub codec: parquet.CompressionCodec
@@ -31,6 +30,10 @@ pub struct ColumnMeta {
     pub column_index_length: Option<i32>
     pub bloom_filter_offset: Option<i64>
     pub bloom_filter_length: Option<i32>
+    pub has_min_max: bool
+    pub min_value: Vec<u8>
+    pub max_value: Vec<u8>
+    pub null_count: Option<i64>
 }
 
 /// One `RowGroup`.
@@ -219,6 +222,36 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
     }
 }
 
+/// The min/max/null fields of a thrift `Statistics` struct.
+priv fn read_statistics(data: [u8], mut r: CompactReader, depth: u64) -> (bool, Vec<u8>, Vec<u8>, Option<i64>) fails { quiver.Error } {
+    if depth > 64 {
+        fail .InvalidThrift
+    }
+    let min_value: Vec<u8> = []
+    let max_value: Vec<u8> = []
+    let has_min: bool = false
+    let has_max: bool = false
+    let null_count: Option<i64> = .None
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return (has_min && has_max, move min_value, move max_value, null_count)
+        }
+        if fh.field_id == 3 && fh.wire_type == CT_I64 {
+            null_count = .Some(read_i64(data, mut r)?)
+        } else if fh.field_id == 5 && fh.wire_type == CT_BINARY {
+            max_value = read_binary(data, mut r)?
+            has_max = true
+        } else if fh.field_id == 6 && fh.wire_type == CT_BINARY {
+            min_value = read_binary(data, mut r)?
+            has_min = true
+        } else {
+            skip_field(data, mut r, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
 priv fn read_column_meta(data: [u8], mut r: CompactReader, depth: u64) -> ColumnMeta fails { quiver.Error } {
     if depth > 64 {
         fail .InvalidThrift
@@ -232,6 +265,10 @@ priv fn read_column_meta(data: [u8], mut r: CompactReader, depth: u64) -> Column
     let dictionary_page_offset: Option<i64> = .None
     let bloom_filter_offset: Option<i64> = .None
     let bloom_filter_length: Option<i32> = .None
+    let has_min_max: bool = false
+    let min_value: Vec<u8> = []
+    let max_value: Vec<u8> = []
+    let null_count: Option<i64> = .None
     let last_id: i16 = 0
     loop {
         let fh = read_field_header(data, mut r, mut last_id)?
@@ -252,6 +289,10 @@ priv fn read_column_meta(data: [u8], mut r: CompactReader, depth: u64) -> Column
                 column_index_length: .None,
                 bloom_filter_offset: bloom_filter_offset,
                 bloom_filter_length: bloom_filter_length,
+                has_min_max: has_min_max,
+                min_value: move min_value,
+                max_value: move max_value,
+                null_count: null_count,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
@@ -283,6 +324,12 @@ priv fn read_column_meta(data: [u8], mut r: CompactReader, depth: u64) -> Column
             data_page_offset = read_i64(data, mut r)?
         } else if fh.field_id == 11 && fh.wire_type == CT_I64 {
             dictionary_page_offset = .Some(read_i64(data, mut r)?)
+        } else if fh.field_id == 12 && fh.wire_type == CT_STRUCT {
+            let (hm, mn, mx, nc) = read_statistics(data, mut r, depth + 1)?
+            has_min_max = hm
+            min_value = move mn
+            max_value = move mx
+            null_count = nc
         } else if fh.field_id == 14 && fh.wire_type == CT_I64 {
             bloom_filter_offset = .Some(read_i64(data, mut r)?)
         } else if fh.field_id == 15 && fh.wire_type == CT_I32 {

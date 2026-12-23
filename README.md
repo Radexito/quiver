@@ -45,6 +45,8 @@ writes whole columns.
   - Rebuilds nested arrays from repetition/definition levels.
   - Reads back the page indexes for page-level pruning (`page_can_match`)
     and bloom filters (`read_bloom_filter`, `bloom_can_match`).
+  - `decode_file_filtered` prunes whole row groups with column statistics,
+    page indexes and bloom filters before decoding them.
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.

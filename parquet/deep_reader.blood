@@ -457,63 +457,208 @@ priv fn assemble_node(
 /// Per-chunk cap against allocation bombs (matches Blood's parquet limits).
 priv const MAX_CHUNK_VALUES: u64 = 67_108_864
 
+/// Decode one row group into an Arrow record batch.
+priv fn decode_row_group_nested(
+    file: [u8],
+    meta: FileMetadata,
+    rg: u64,
+    move schema: arrow.Schema,
+    nodes: [PlanNode],
+    leaf_plans: [LeafPlan],
+) -> arrow.RecordBatch fails { quiver.Error } {
+    let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
+    if nrows > MAX_CHUNK_VALUES {
+        fail .InvalidPage
+    }
+    if meta.row_groups[rg].columns.len() != leaf_plans.len() {
+        fail .ColumnCountMismatch
+    }
+    let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
+    let all: Vec<IndexSel> = Vec.with_capacity(leaf_plans.len())
+    let level_scratch: Vec<u32> = []
+    let starts: Vec<u64> = []
+    for c in 0..leaf_plans.len() {
+        let cm: ColumnMeta = meta.row_groups[rg].columns[c]
+        let start_i: i64 = match cm.dictionary_page_offset {
+            .Some(d) => if d < cm.data_page_offset { d } else { cm.data_page_offset },
+            .None => cm.data_page_offset,
+        }
+        if start_i < 0 || cm.total_compressed_size < 0 {
+            fail .InvalidPage
+        }
+        let start: u64 = start_i.to_u64()
+        let len: u64 = cm.total_compressed_size.to_u64()
+        if start > file.len() || len > file.len() - start {
+            fail .Truncated
+        }
+        let total_values: u64 = cm.num_values.to_u64()
+        if total_values > MAX_CHUNK_VALUES {
+            fail .InvalidPage
+        }
+        let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec, mut level_scratch)?
+        let sel: IndexSel = IndexSel.identity(ld.entries)
+        all.push(move sel)
+        leaves.push(move ld)
+    }
+    let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let off: u64 = nodes[i].leaf_start
+        let cnt: u64 = nodes[i].leaf_count
+        if is_leaf_node(nodes[i]) {
+            let ld: LeafData = std.mem.replace(mut leaves[off], LeafData.empty())
+            cols.push(move build_flat_leaf(nodes[i], move ld, leaf_pt(nodes[i])?)?)
+        } else {
+            cols.push(move assemble_node(nodes[i], mut leaves, mut all[off..off + cnt], nrows, 0, mut starts)?)
+        }
+    }
+    let batch: arrow.RecordBatch = try {
+        arrow.RecordBatch.new(schema, cols)?
+    } catch {
+        _ => fail .RowCountMismatch,
+    }
+    batch
+}
+
 /// Read a Parquet file of any flat or nested List/Struct schema into Arrow.
 pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
     let meta: FileMetadata = read_file_metadata(file)?
     let (schema, nodes, leaf_plans) = plan_schema(meta)?
     let batches: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
     for rg in 0..meta.row_groups.len() {
-        let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
-        if nrows > MAX_CHUNK_VALUES {
-            fail .InvalidPage
-        }
-        if meta.row_groups[rg].columns.len() != leaf_plans.len() {
-            fail .ColumnCountMismatch
-        }
-        let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
-        let all: Vec<IndexSel> = Vec.with_capacity(leaf_plans.len())
-        let level_scratch: Vec<u32> = []
-        let starts: Vec<u64> = []
-        for c in 0..leaf_plans.len() {
-            let cm: ColumnMeta = meta.row_groups[rg].columns[c]
-            let start_i: i64 = match cm.dictionary_page_offset {
-                .Some(d) => if d < cm.data_page_offset { d } else { cm.data_page_offset },
-                .None => cm.data_page_offset,
-            }
-            if start_i < 0 || cm.total_compressed_size < 0 {
-                fail .InvalidPage
-            }
-            let start: u64 = start_i.to_u64()
-            let len: u64 = cm.total_compressed_size.to_u64()
-            if start > file.len() || len > file.len() - start {
-                fail .Truncated
-            }
-            let total_values: u64 = cm.num_values.to_u64()
-            if total_values > MAX_CHUNK_VALUES {
-                fail .InvalidPage
-            }
-            let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec, mut level_scratch)?
-            let sel: IndexSel = IndexSel.identity(ld.entries)
-            all.push(move sel)
-            leaves.push(move ld)
-        }
-        let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())
-        for i in 0..nodes.len() {
-            let off: u64 = nodes[i].leaf_start
-            let cnt: u64 = nodes[i].leaf_count
-            if is_leaf_node(nodes[i]) {
-                let ld: LeafData = std.mem.replace(mut leaves[off], LeafData.empty())
-                cols.push(move build_flat_leaf(nodes[i], move ld, leaf_pt(nodes[i])?)?)
+        batches.push(move decode_row_group_nested(
+            file,
+            meta,
+            rg,
+            schema.clone(),
+            nodes.view_of(),
+            leaf_plans.view_of(),
+        )?)
+    }
+    (schema, move batches)
+}
+
+/// A predicate over one column, used to prune row groups.
+@derive(Eq, Show)
+pub struct Filter {
+    pub column: u64
+    pub op: parquet.CmpOp
+    pub value: parquet.PredValue
+}
+
+/// The PLAIN bytes of a predicate literal for a physical type.
+priv fn predicate_bytes(value: parquet.PredValue, pt: parquet.PhysicalType) -> Option<std.bytes.Bytes> {
+    match value {
+        .Int { v } => {
+            if pt == .Int32 {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(v.to_u32())
+                .Some(move b)
+            } else if pt == .Int64 {
+                let b = std.bytes.Bytes.new()
+                b.push_u64_le(v.to_u64())
+                .Some(move b)
             } else {
-                cols.push(move assemble_node(nodes[i], mut leaves, mut all[off..off + cnt], nrows, 0, mut starts)?)
+                .None
+            }
+        },
+        .Float { v } => {
+            if pt == .Double {
+                let b = std.bytes.Bytes.new()
+                b.push_u64_le(v.to_bits())
+                .Some(move b)
+            } else if pt == .Float {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(v.to_f32().to_bits())
+                .Some(move b)
+            } else {
+                .None
+            }
+        },
+        .Bytes { v } => .Some(std.bytes.Bytes.from_vec(v.clone())),
+    }
+}
+
+/// Whether a row group can contain a row matching every filter.
+///
+/// Conservative: uses column statistics, page indexes and bloom filters,
+/// and keeps the group when a check cannot decide or fails.
+priv fn row_group_may_match(file: [u8], meta: FileMetadata, rg: u64, filters: Vec<Filter>) -> bool {
+    let nrows: i64 = meta.row_groups[rg].num_rows
+    for f in filters {
+        if f.column >= meta.row_groups[rg].columns.len() {
+            continue
+        }
+        let cm: ColumnMeta = meta.row_groups[rg].columns[f.column].clone()
+        let pt: parquet.PhysicalType = cm.phys_type
+        let pred = parquet.Predicate { col_index: f.column, op: f.op, value: f.value.clone() }
+        if cm.has_min_max {
+            let ci = ColumnIndex {
+                null_pages: [cm.null_count is .Some(nc) && nc >= nrows],
+                min_values: [cm.min_value.clone()],
+                max_values: [cm.max_value.clone()],
+                boundary_order: 0,
+                null_counts: [],
+            }
+            if !page_can_match(ci, 0, pt, pred) {
+                return false
+            }
+        } else if cm.null_count is .Some(nc) && nc >= nrows {
+            return false
+        }
+        let empty = ColumnIndex {
+            null_pages: [],
+            min_values: [],
+            max_values: [],
+            boundary_order: 0,
+            null_counts: [],
+        }
+        let pci: ColumnIndex = read_column_index(file, cm) ?? empty
+        if pci.min_values.len() > 0 {
+            let any: bool = for pg in 0..pci.min_values.len() {
+                if page_can_match(pci, pg, pt, pred) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any {
+                return false
             }
         }
-        let batch: arrow.RecordBatch = try {
-            arrow.RecordBatch.new(schema.clone(), cols)?
-        } catch {
-            _ => fail .RowCountMismatch,
+        if f.op == .Eq {
+            match read_bloom_filter(file, cm) ?? .None {
+                .Some(bf) => match predicate_bytes(f.value, pt) {
+                    .Some(lit) => if !bloom_can_match(bf, file, lit.view_of()) {
+                        return false
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
         }
-        batches.push(move batch)
+    }
+    true
+}
+
+/// Read a Parquet file, keeping only row groups that may match every filter.
+///
+/// Row groups are returned whole: a kept group may still hold non-matching
+/// rows, but a pruned group provably holds none.
+pub fn decode_file_filtered(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
+    let meta: FileMetadata = read_file_metadata(file)?
+    let (schema, nodes, leaf_plans) = plan_schema(meta)?
+    let batches: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
+    for rg in 0..meta.row_groups.len() {
+        if row_group_may_match(file, meta, rg, filters) {
+            batches.push(move decode_row_group_nested(
+                file,
+                meta,
+                rg,
+                schema.clone(),
+                nodes.view_of(),
+                leaf_plans.view_of(),
+            )?)
+        }
     }
     (schema, move batches)
 }

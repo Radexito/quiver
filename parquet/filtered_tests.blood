@@ -1,0 +1,81 @@
+namespace quiver.parquet
+
+test "filtered read prunes row groups with statistics and bloom" {
+    let b0 = arrow.Int64Builder.new()
+    b0.append(1)
+    b0.append(100)
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    let b2 = arrow.Int64Builder.new()
+    b2.append(50)
+    b2.append(100)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b0.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b1.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b2.finish()])?)
+
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 50 } })
+
+    // Without a bloom filter, statistics keep row groups 0 and 2.
+    let plain: Vec<u8> = encode(schema, batches)?
+    let (_, kept_plain) = decode_file_filtered(plain, filters)?
+    assert kept_plain.len() == 2
+
+    // With a bloom filter, group 0 is pruned too: 50 is not in {1, 100}.
+    let bloomed: Vec<u8> = encode_with(schema, batches, Options { bloom_filter: true })?
+    let (out_schema, kept) = decode_file_filtered(bloomed, filters)?
+    assert out_schema.num_fields() == 1
+    assert kept.len() == 1
+    match kept[0].column(0) {
+        .Primitive(p) => assert p.i64_at(0) == 50 && p.i64_at(1) == 100,
+        _ => assert false,
+    }
+
+    // A full read still has all three groups, and the pruned one is the only
+    // group with a matching row.
+    let (_, full) = decode_file(bloomed)?
+    assert full.len() == 3
+    let matching: u64 = 0
+    for i in 0..full.len() {
+        match full[i].column(0) {
+            .Primitive(p) => for k in 0..p.len() {
+                if p.i64_at(k) == 50 {
+                    matching += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    assert matching == 1
+}
+
+test "filtered read prunes with range predicates" {
+    let b0 = arrow.Int64Builder.new()
+    b0.append(1)
+    b0.append(2)
+    let b1 = arrow.Int64Builder.new()
+    b1.append(10)
+    b1.append(20)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b0.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b1.finish()])?)
+    let bytes: Vec<u8> = encode(schema, batches)?
+
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Gt, value: .Int { v: 15 } })
+    let (_, kept) = decode_file_filtered(bytes, filters)?
+    assert kept.len() == 1
+    match kept[0].column(0) {
+        .Primitive(p) => assert p.i64_at(0) == 10,
+        _ => assert false,
+    }
+
+    filters.clear()
+    filters.push(Filter { column: 0, op: .Lt, value: .Int { v: 0 } })
+    let (_, none) = decode_file_filtered(bytes, filters)?
+    assert none.len() == 0
+}
