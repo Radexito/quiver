@@ -1,0 +1,55 @@
+namespace quiver
+
+/// An Arrow schema plus the record batches that hold its rows.
+pub struct Table {
+    pub schema: arrow.Schema
+    pub batches: Vec<arrow.RecordBatch>
+}
+
+/// An empty table with a schema and no batches.
+pub fn Table.new(move schema: arrow.Schema) -> Table {
+    Table { schema: move schema, batches: [] }
+}
+
+/// A one-batch table.
+pub fn Table.from_batch(move batch: arrow.RecordBatch) -> Table {
+    let schema: arrow.Schema = batch.schema().to_owned()
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    Table { schema: move schema, batches: move batches }
+}
+
+/// Append a batch whose schema matches the table's.
+pub fn Table.push(mut t: Table, move batch: arrow.RecordBatch) fails { Error } {
+    if batch.schema() != t.schema {
+        fail .SchemaMismatch
+    }
+    t.batches.push(move batch)
+}
+
+/// Total rows across every batch.
+pub fn Table.num_rows(t: Table) -> u64 {
+    let n: u64 = 0
+    for b in t.batches {
+        n += b.num_rows()
+    }
+    n
+}
+
+/// Number of columns, taken from the schema.
+pub fn Table.num_columns(t: Table) -> u64 {
+    t.schema.num_fields()
+}
+
+test "table rows and columns" {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("a", .Int64, false),
+        arrow.Field.new("b", .Utf8, true),
+    ])
+    let a: arrow.Array = arrow.Int64Builder.new().finish()
+    let b: arrow.Array = arrow.StringBuilder.new().finish()
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(move schema, [a, b])?
+    let t: Table = Table.from_batch(move batch)
+    assert t.num_rows() == 0
+    assert t.num_columns() == 2
+}

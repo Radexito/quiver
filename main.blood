@@ -1,0 +1,83 @@
+namespace quiver
+
+/// Write a small demo Parquet file with mixed column types and two row groups.
+pub fn demo_main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let args = std.os.args()
+        let path: str = if args.len() > 0 {
+            args[0].clone()
+        } else {
+            "/tmp/opencode/quiver_demo.parquet"
+        }
+        let schema: arrow.Schema = arrow.Schema.new([
+            arrow.Field.new("id", .Int64, false),
+            arrow.Field.new("score", .Float64, true),
+            arrow.Field.new("name", .Utf8, true),
+            arrow.Field.new("active", .Boolean, true),
+            arrow.Field.new("ratio", .Float32, true),
+            arrow.Field.new("count", .UInt32, true),
+        ])
+        let ids = arrow.Int64Builder.new()
+        ids.append(1)
+        ids.append(2)
+        ids.append(3)
+        let scores = arrow.Float64Builder.new()
+        scores.append(0.5)
+        scores.append_null()
+        scores.append(2.5)
+        let names = arrow.StringBuilder.new()
+        names.append("ada")?
+        names.append("grace")?
+        names.append("alan")?
+        let active = arrow.BooleanBuilder.new()
+        active.append(true)
+        active.append(false)
+        active.append_null()
+        let ratio = arrow.Float32Builder.with_capacity(8)
+        ratio.append(0.25)
+        ratio.append(1.5)
+        ratio.append(-3.0)
+        let counts = arrow.UInt32Builder.with_capacity(8)
+        counts.append(7)
+        counts.append_null()
+        counts.append(9)
+        let batch1: arrow.RecordBatch = arrow.RecordBatch.new(
+            schema.clone(),
+            [ids.finish(), scores.finish(), names.finish(), active.finish(), ratio.finish(), counts.finish()],
+        )?
+
+        let ids2 = arrow.Int64Builder.new()
+        ids2.append(4)
+        ids2.append(5)
+        let scores2 = arrow.Float64Builder.new()
+        scores2.append(-1.0)
+        scores2.append(4.5)
+        let names2 = arrow.StringBuilder.new()
+        names2.append("edsger")?
+        names2.append("barbara")?
+        let active2 = arrow.BooleanBuilder.new()
+        active2.append(true)
+        active2.append(true)
+        let ratio2 = arrow.Float32Builder.with_capacity(8)
+        ratio2.append(0.0)
+        ratio2.append(2.0)
+        let counts2 = arrow.UInt32Builder.with_capacity(8)
+        counts2.append(11)
+        counts2.append(12)
+        let batch2: arrow.RecordBatch = arrow.RecordBatch.new(
+            schema.clone(),
+            [ids2.finish(), scores2.finish(), names2.finish(), active2.finish(), ratio2.finish(), counts2.finish()],
+        )?
+
+        let bytes: Vec<u8> = parquet.encode(schema, [batch1, batch2])?
+        std.sys.Fs.write(path, bytes)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        _ => 1,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { demo_main() }
+}

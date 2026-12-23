@@ -1,0 +1,368 @@
+namespace quiver.parquet
+
+/// One flat leaf column: its name and Parquet physical mapping.
+struct ColumnSpec {
+    name: str
+    phys_type: parquet.PhysicalType
+    repetition: parquet.RepetitionType
+    converted_type: Option<i32>
+}
+
+/// Parquet `Type` thrift code.
+priv fn physical_code(pt: parquet.PhysicalType) -> i32 {
+    match pt {
+        .Boolean => 0,
+        .Int32 => 1,
+        .Int64 => 2,
+        .Int96 => 3,
+        .Float => 4,
+        .Double => 5,
+        .ByteArray => 6,
+        .FixedLenByteArray => 7,
+    }
+}
+
+/// Parquet `FieldRepetitionType` thrift code.
+priv fn repetition_code(rt: parquet.RepetitionType) -> i32 {
+    match rt {
+        .Required => 0,
+        .Optional => 1,
+        .Repeated => 2,
+    }
+}
+
+/// Parquet `Encoding` thrift code.
+priv fn encoding_code(enc: parquet.Encoding) -> i32 {
+    match enc {
+        .Plain => 0,
+        .PlainDictionary => 2,
+        .Rle => 3,
+        .BitPacked => 4,
+        .DeltaBinaryPacked => 5,
+        .DeltaLengthByteArray => 6,
+        .DeltaByteArray => 7,
+        .RleDictionary => 8,
+        .ByteStreamSplit => 9,
+    }
+}
+
+/// The Parquet physical type for a supported Arrow type.
+pub fn physical_type_of(dt: arrow.DataType) -> Option<parquet.PhysicalType> {
+    match dt {
+        .Boolean => .Some(.Boolean),
+        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .Date32 | .Time32 { .. } => .Some(.Int32),
+        .Int64 | .UInt64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Some(.Int64),
+        .Float32 => .Some(.Float),
+        .Float64 => .Some(.Double),
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => .Some(.ByteArray),
+        _ => .None,
+    }
+}
+
+/// The Parquet `ConvertedType` annotation for an Arrow type, when one applies.
+pub fn converted_type_of(dt: arrow.DataType) -> Option<i32> {
+    match dt {
+        .Utf8 | .LargeUtf8 => .Some(0),
+        .UInt8 => .Some(11),
+        .UInt16 => .Some(12),
+        .UInt32 => .Some(13),
+        .UInt64 => .Some(14),
+        .Int8 => .Some(15),
+        .Int16 => .Some(16),
+        .Int32 => .Some(17),
+        .Int64 => .Some(18),
+        .Date32 => .Some(6),
+        _ => .None,
+    }
+}
+
+/// Build the flat column plan for a schema, rejecting nested or unsupported types.
+priv fn plan_columns(schema: arrow.Schema) -> Vec<ColumnSpec> fails { quiver.Error } {
+    if schema.num_fields() == 0 {
+        fail .EmptySchema
+    }
+    let specs: Vec<ColumnSpec> = Vec.with_capacity(schema.num_fields())
+    for f in schema.fields {
+        let pt: parquet.PhysicalType = match physical_type_of(f.data_type) {
+            .Some(t) => t,
+            .None => fail .UnsupportedType,
+        }
+        specs.push(ColumnSpec {
+            name: f.name.clone(),
+            phys_type: pt,
+            repetition: if f.nullable { parquet.RepetitionType.Optional } else { .Required },
+            converted_type: converted_type_of(f.data_type),
+        })
+    }
+    specs
+}
+
+/// Encode one Arrow record batch as a Parquet file (flat columns, PLAIN values,
+/// uncompressed V1 data pages, one row group per batch).
+pub fn encode(schema: arrow.Schema, batches: [arrow.RecordBatch]) -> Vec<u8> fails { quiver.Error } {
+    let specs: Vec<ColumnSpec> = plan_columns(schema)?
+    let ncols: u64 = specs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    out.push_bytes(b"PAR1")
+    let row_groups: Vec<std.bytes.Bytes> = []
+    let num_rows: u64 = 0
+    for b in batches {
+        if b.num_columns() != ncols {
+            fail .ColumnCountMismatch
+        }
+        if b.num_rows() == 0 {
+            continue
+        }
+        row_groups.push(move encode_row_group(b, specs.view_of(), mut out)?)
+        num_rows += b.num_rows()
+    }
+    let footer: std.bytes.Bytes = encode_footer(specs.view_of(), num_rows, row_groups)
+    out.push_bytes(footer.view_of())
+    out.push_u32_le(footer.len().to_u32())
+    out.push_bytes(b"PAR1")
+    out.into_vec()
+}
+
+/// Encode a Quiver table as a Parquet file.
+pub fn encode_table(t: quiver.Table) -> Vec<u8> fails { quiver.Error } {
+    encode(t.schema, t.batches)?
+}
+
+/// Append one row group's pages to `out` and return its thrift-encoded `RowGroup`.
+priv fn encode_row_group(
+    batch: arrow.RecordBatch,
+    specs: [ColumnSpec],
+    mut out: std.bytes.Bytes,
+) -> std.bytes.Bytes fails { quiver.Error } {
+    let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
+    let total_uncompressed: i64 = 0
+    for c in 0..specs.len() {
+        let arr: view arrow.Array = batch.column(c)
+        let page_start: u64 = out.len()
+        let body: std.bytes.Bytes = encode_page_body(arr, specs[c])?
+        let header: std.bytes.Bytes = encode_data_page_header(
+            batch.num_rows().to_i32(),
+            body.len().to_i32(),
+        )
+        out.push_bytes(header.view_of())
+        out.push_bytes(body.view_of())
+        let chunk_len: u64 = header.len() + body.len()
+        total_uncompressed += chunk_len.to_i64()
+        chunks.push(move encode_column_chunk(
+            specs[c],
+            batch.num_rows(),
+            page_start,
+            chunk_len,
+        ))
+    }
+    let rg = CompactWriter.new()
+    rg.struct_list_field(1, chunks)
+    rg.i64_field(2, total_uncompressed)
+    rg.i64_field(3, batch.num_rows().to_i64())
+    rg.stop()
+    rg.into_bytes()
+}
+
+/// The page body: optional definition levels, then PLAIN values.
+priv fn encode_page_body(arr: arrow.Array, spec: ColumnSpec) -> std.bytes.Bytes fails { quiver.Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if spec.repetition == .Optional {
+        let levels: std.bytes.Bytes = encode_def_levels(arr)
+        body.push_u32_le(levels.len().to_u32())
+        body.push_bytes(levels.view_of())
+    }
+    encode_plain(arr, spec.phys_type, mut body)?
+    body
+}
+
+/// RLE/bit-packed hybrid definition levels for a flat optional column
+/// (max level 1, bit width 1), emitted as bit-packed groups of eight.
+priv fn encode_def_levels(arr: arrow.Array) -> std.bytes.Bytes {
+    let n: u64 = arr.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let groups: u64 = (n + 7) / 8
+    if groups == 0 {
+        return out
+    }
+    write_varint(mut out, (groups << 1) | 1)
+    for g in 0..groups {
+        let acc: u64 = 0
+        for j in 0..8 {
+            let i: u64 = g * 8 + j
+            if i < n && arr.is_valid(i) {
+                acc |= 1 << j
+            }
+        }
+        out.push_byte(acc.to_u8())
+    }
+    out
+}
+
+/// PLAIN-encode the non-null values of one array.
+priv fn encode_plain(
+    arr: arrow.Array,
+    pt: parquet.PhysicalType,
+    mut out: std.bytes.Bytes,
+) fails { quiver.Error } {
+    match arr {
+        .Boolean(a) => encode_plain_bool(a, mut out),
+        .Primitive(a) => encode_plain_primitive(a, pt, mut out)?,
+        .Binary(a) => encode_plain_binary(a, mut out)?,
+        _ => fail .UnsupportedType,
+    }
+}
+
+priv fn encode_plain_bool(a: arrow.BooleanArray, mut out: std.bytes.Bytes) {
+    let bit: u64 = 0
+    let acc: u64 = 0
+    for i in 0..a.len() {
+        if a.is_valid(i) {
+            if a.value(i) {
+                acc |= 1 << (bit % 8)
+            }
+            bit += 1
+            if bit % 8 == 0 {
+                out.push_byte(acc.to_u8())
+                acc = 0
+            }
+        }
+    }
+    if bit % 8 != 0 {
+        out.push_byte(acc.to_u8())
+    }
+}
+
+priv fn encode_plain_primitive(
+    a: arrow.PrimitiveArray,
+    pt: parquet.PhysicalType,
+    mut out: std.bytes.Bytes,
+) fails { quiver.Error } {
+    let n: u64 = a.len()
+    match a.data_type() {
+        .Int8 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i8_at(i).to_u32()) } },
+        .Int16 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i16_at(i).to_u32()) } },
+        .Int32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
+        .UInt8 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u8_at(i).to_u32()) } },
+        .UInt16 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u16_at(i).to_u32()) } },
+        .UInt32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u32_at(i)) } },
+        .Int64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
+        .UInt64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.u64_at(i)) } },
+        .Date32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
+        .Time32 { .. } => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
+        .Date64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
+        .Time64 { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
+        .Timestamp { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
+        .Duration { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
+        .Float32 => {
+            if pt != .Float {
+                fail .UnsupportedType
+            }
+            for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.f32_at(i).to_bits()) } }
+        },
+        .Float64 => {
+            if pt != .Double {
+                fail .UnsupportedType
+            }
+            for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.f64_at(i).to_bits()) } }
+        },
+        _ => fail .UnsupportedType,
+    }
+}
+
+priv fn encode_plain_binary(a: arrow.BinaryArray, mut out: std.bytes.Bytes) fails { quiver.Error } {
+    for i in 0..a.len() {
+        if a.is_valid(i) {
+            let xs: [u8] = a.bytes_at(i)
+            if xs.len() > 4_294_967_295 {
+                fail .ValueTooLarge
+            }
+            out.push_u32_le(xs.len().to_u32())
+            out.push_bytes(xs)
+        }
+    }
+}
+
+/// Thrift `PageHeader` for one V1 data page.
+priv fn encode_data_page_header(num_values: i32, body_len: i32) -> std.bytes.Bytes {
+    let dph = CompactWriter.new()
+    dph.i32_field(1, num_values)
+    dph.i32_field(2, encoding_code(.Plain))
+    dph.i32_field(3, encoding_code(.Rle))
+    dph.i32_field(4, encoding_code(.Rle))
+    dph.stop()
+    let ph = CompactWriter.new()
+    ph.i32_field(1, 0)
+    ph.i32_field(2, body_len)
+    ph.i32_field(3, body_len)
+    ph.struct_field(5, dph.into_bytes())
+    ph.stop()
+    ph.into_bytes()
+}
+
+/// Thrift `ColumnChunk` with its embedded `ColumnMetaData`.
+priv fn encode_column_chunk(
+    spec: ColumnSpec,
+    num_rows: u64,
+    page_start: u64,
+    chunk_len: u64,
+) -> std.bytes.Bytes {
+    let cm = CompactWriter.new()
+    cm.i32_field(1, physical_code(spec.phys_type))
+    cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
+    cm.str_list_field(3, [spec.name.clone()])
+    cm.i32_field(4, 0)
+    cm.i64_field(5, num_rows.to_i64())
+    cm.i64_field(6, chunk_len.to_i64())
+    cm.i64_field(7, chunk_len.to_i64())
+    cm.i64_field(9, page_start.to_i64())
+    cm.stop()
+    let cc = CompactWriter.new()
+    cc.i64_field(2, page_start.to_i64())
+    cc.struct_field(3, cm.into_bytes())
+    cc.stop()
+    cc.into_bytes()
+}
+
+/// Thrift `SchemaElement` for the root of a flat schema.
+priv fn encode_root_schema(ncols: u64) -> std.bytes.Bytes {
+    let root = CompactWriter.new()
+    root.str_field(4, "arrow_schema")
+    root.i32_field(5, ncols.to_i32())
+    root.stop()
+    root.into_bytes()
+}
+
+/// Thrift `SchemaElement` for one flat leaf column.
+priv fn encode_leaf_schema(spec: ColumnSpec) -> std.bytes.Bytes {
+    let se = CompactWriter.new()
+    se.i32_field(1, physical_code(spec.phys_type))
+    se.i32_field(3, repetition_code(spec.repetition))
+    se.str_field(4, spec.name)
+    match spec.converted_type {
+        .Some(ct) => se.i32_field(6, ct),
+        .None => {},
+    }
+    se.stop()
+    se.into_bytes()
+}
+
+/// Thrift `FileMetaData` for the whole file.
+priv fn encode_footer(
+    specs: [ColumnSpec],
+    num_rows: u64,
+    row_groups: Vec<std.bytes.Bytes>,
+) -> std.bytes.Bytes {
+    let schema: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len() + 1)
+    schema.push(move encode_root_schema(specs.len()))
+    for spec in specs {
+        schema.push(move encode_leaf_schema(spec))
+    }
+    let fm = CompactWriter.new()
+    fm.i32_field(1, 1)
+    fm.struct_list_field(2, schema)
+    fm.i64_field(3, num_rows.to_i64())
+    fm.struct_list_field(4, row_groups)
+    fm.str_field(6, "quiver 0.1.0")
+    fm.stop()
+    fm.into_bytes()
+}

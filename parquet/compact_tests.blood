@@ -1,0 +1,48 @@
+namespace quiver.parquet
+
+test "compact writer encodes i32 field" {
+    let w = CompactWriter.new()
+    w.i32_field(1, 5)
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    assert std.bytes.eq(enc.view_of(), b"\x15\x0a\x00")
+}
+
+test "compact writer encodes negative i64 field" {
+    let w = CompactWriter.new()
+    w.i64_field(3, -1)
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    assert std.bytes.eq(enc.view_of(), b"\x36\x01\x00")
+}
+
+test "compact writer encodes bool and binary fields" {
+    let w = CompactWriter.new()
+    w.bool_field(2, true)
+    w.binary_field(4, b"hi")
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    assert std.bytes.eq(enc.view_of(), b"\x21\x28\x02hi\x00")
+}
+
+test "compact writer long-form field id and list header" {
+    let w = CompactWriter.new()
+    w.i32_field(16, 0)
+    w.i32_list_field(20, [0, 3])
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    // field 16: type byte 0x05 then zigzag(16)=32; value 0.
+    // field 20: delta 4 -> 0x49 (list), list header 2 elements of i32 -> 0x25, then 0 and zigzag(3)=6.
+    assert std.bytes.eq(enc.view_of(), b"\x05\x20\x00\x49\x25\x00\x06\x00")
+}
+
+test "compact writer nested struct splice" {
+    let inner = CompactWriter.new()
+    inner.i32_field(1, 7)
+    inner.stop()
+    let w = CompactWriter.new()
+    w.struct_field(2, inner.into_bytes())
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    assert std.bytes.eq(enc.view_of(), b"\x2c\x15\x0e\x00\x00")
+}

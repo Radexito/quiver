@@ -1,0 +1,139 @@
+namespace quiver.parquet
+
+/// Thrift compact-protocol type tags used by Parquet metadata.
+priv const CT_STOP: u8 = 0
+priv const CT_BOOL_TRUE: u8 = 1
+priv const CT_BOOL_FALSE: u8 = 2
+priv const CT_BYTE: u8 = 3
+priv const CT_I16: u8 = 4
+priv const CT_I32: u8 = 5
+priv const CT_I64: u8 = 6
+priv const CT_DOUBLE: u8 = 7
+priv const CT_BINARY: u8 = 8
+priv const CT_LIST: u8 = 9
+priv const CT_SET: u8 = 10
+priv const CT_MAP: u8 = 11
+priv const CT_STRUCT: u8 = 12
+
+/// Writes one Thrift compact-protocol struct at a time.
+///
+/// Nested structs are encoded by their own writer and spliced in with
+/// `struct_field`, so each struct keeps its own field-id delta state.
+pub struct CompactWriter {
+    priv out: std.bytes.Bytes
+    priv last_id: i16
+}
+
+pub fn CompactWriter.new() -> CompactWriter {
+    CompactWriter { out: std.bytes.Bytes.new(), last_id: 0 }
+}
+
+/// The encoded struct bytes.
+pub fn CompactWriter.into_bytes(move w: CompactWriter) -> std.bytes.Bytes {
+    move w.out
+}
+
+/// The encoded struct bytes so far, without consuming the writer.
+pub fn CompactWriter.view(w: CompactWriter) -> [u8] from { w } {
+    w.out.view_of()
+}
+
+/// Base-128 varint, the compact protocol's unsigned integer form.
+priv fn write_varint(mut out: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    while v >= 128 {
+        out.push_byte((v & 127).to_u8() | 128)
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Thrift zigzag mapping: small magnitudes stay short, sign in the low bit.
+priv fn zigzag(v: i64) -> u64 {
+    let u: u64 = v.to_u64()
+    (u << 1) ^ (v >> 63).to_u64()
+}
+
+/// A field header: a type nibble plus, when it fits, the id delta.
+priv fn field_header(mut w: CompactWriter, id: i16, ttype: u8) {
+    let delta: i16 = id - w.last_id
+    if delta > 0 && delta <= 15 {
+        w.out.push_byte((delta.to_u8() << 4) | ttype)
+    } else {
+        w.out.push_byte(ttype)
+        write_varint(mut w.out, zigzag(id.to_i64()))
+    }
+    w.last_id = id
+}
+
+/// A list header: element type plus count, long form past 14 elements.
+priv fn list_header(mut out: std.bytes.Bytes, etype: u8, count: u64) {
+    if count < 15 {
+        out.push_byte((count.to_u8() << 4) | etype)
+    } else {
+        out.push_byte(240 | etype)
+        write_varint(mut out, count)
+    }
+}
+
+pub fn CompactWriter.i32_field(mut w: CompactWriter, id: i16, v: i32) {
+    field_header(mut w, id, CT_I32)
+    write_varint(mut w.out, zigzag(v.to_i64()))
+}
+
+pub fn CompactWriter.i64_field(mut w: CompactWriter, id: i16, v: i64) {
+    field_header(mut w, id, CT_I64)
+    write_varint(mut w.out, zigzag(v))
+}
+
+pub fn CompactWriter.bool_field(mut w: CompactWriter, id: i16, v: bool) {
+    field_header(mut w, id, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+pub fn CompactWriter.binary_field(mut w: CompactWriter, id: i16, v: [u8]) {
+    field_header(mut w, id, CT_BINARY)
+    write_varint(mut w.out, v.len())
+    w.out.push_bytes(v)
+}
+
+pub fn CompactWriter.str_field(mut w: CompactWriter, id: i16, v: str) {
+    field_header(mut w, id, CT_BINARY)
+    write_varint(mut w.out, v.len())
+    w.out.push_str(v)
+}
+
+/// Splice in a struct already encoded by another `CompactWriter`.
+pub fn CompactWriter.struct_field(mut w: CompactWriter, id: i16, v: [u8]) {
+    field_header(mut w, id, CT_STRUCT)
+    w.out.push_bytes(v)
+}
+
+pub fn CompactWriter.i32_list_field(mut w: CompactWriter, id: i16, vs: [i32]) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_I32, vs.len())
+    for v in vs {
+        write_varint(mut w.out, zigzag(v.to_i64()))
+    }
+}
+
+pub fn CompactWriter.str_list_field(mut w: CompactWriter, id: i16, vs: [str]) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_BINARY, vs.len())
+    for v in vs {
+        write_varint(mut w.out, v.len())
+        w.out.push_str(v)
+    }
+}
+
+pub fn CompactWriter.struct_list_field(mut w: CompactWriter, id: i16, vs: Vec<std.bytes.Bytes>) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_STRUCT, vs.len())
+    for v in vs {
+        w.out.push_bytes(v.view_of())
+    }
+}
+
+/// Close the struct.
+pub fn CompactWriter.stop(mut w: CompactWriter) {
+    w.out.push_byte(CT_STOP)
+}

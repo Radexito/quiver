@@ -1,0 +1,13 @@
+namespace quiver
+
+/// Failures raised by Quiver's encoders and table helpers.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnsupportedType
+    UnsupportedSchema
+    ColumnCountMismatch
+    RowCountMismatch
+    SchemaMismatch
+    ValueTooLarge
+    EmptySchema
+}

@@ -1,0 +1,125 @@
+namespace quiver.parquet
+
+test "parquet writer round-trips numeric and text columns" {
+    let i32b = arrow.Int32Builder.new()
+    i32b.append(1)
+    i32b.append_null()
+    i32b.append(-3)
+    let i64b = arrow.Int64Builder.new()
+    i64b.append(10)
+    i64b.append(20)
+    i64b.append(30)
+    let f64b = arrow.Float64Builder.new()
+    f64b.append(1.5)
+    f64b.append_null()
+    f64b.append(-2.25)
+    let sb = arrow.StringBuilder.new()
+    sb.append("a")?
+    sb.append_null()
+    sb.append("ccc")?
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("i32", .Int32, true),
+        arrow.Field.new("i64", .Int64, false),
+        arrow.Field.new("f64", .Float64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [i32b.finish(), i64b.finish(), f64b.finish(), sb.finish()],
+    )?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.num_rows == 3
+    assert meta.leaves.len() == 4
+    assert meta.row_groups.len() == 1
+    assert meta.leaves[0].name == "i32"
+    assert meta.leaves[0].repetition == .Optional
+    assert meta.leaves[1].name == "i64"
+    assert meta.leaves[1].repetition == .Required
+    assert meta.leaves[0].phys_type == .Int32
+    assert meta.leaves[1].phys_type == .Int64
+    assert meta.leaves[2].phys_type == .Double
+    assert meta.leaves[3].phys_type == .ByteArray
+
+    let s0: parquet.SumResult = parquet.sum_column_slice(bytes, meta.clone(), 0)?
+    assert s0.count == 2
+    assert s0.nulls == 1
+    assert s0.sum.lo == 0xffff_ffff_ffff_fffe
+    let s1: parquet.SumResult = parquet.sum_column_slice(bytes, meta.clone(), 1)?
+    assert s1.count == 3
+    assert s1.nulls == 0
+    assert s1.sum.lo == 60
+
+    let st2: parquet.ColStatsResult = parquet.stats_column_slice(bytes, meta.clone(), 2)?
+    assert st2.count == 2
+    assert st2.nulls == 1
+    assert st2.has_float
+    assert st2.min_float == -2.25
+    assert st2.max_float == 1.5
+
+    let st3: parquet.ColStatsResult = parquet.stats_column_slice(bytes, meta, 3)?
+    assert st3.count == 2
+    assert st3.nulls == 1
+    assert st3.has_bytes
+    assert std.bytes.eq(st3.min_bytes, b"a")
+    assert std.bytes.eq(st3.max_bytes, b"ccc")
+}
+
+test "parquet writer writes one row group per batch" {
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    let b2 = arrow.Int64Builder.new()
+    b2.append(3)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b1.finish()])?
+    let batch2: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b2.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch1, batch2])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.num_rows == 3
+    assert meta.row_groups.len() == 2
+    assert meta.row_groups[0].num_rows == 2
+    assert meta.row_groups[1].num_rows == 1
+    let s: parquet.SumResult = parquet.sum_column_slice(bytes, meta, 0)?
+    assert s.count == 3
+    assert s.sum.lo == 6
+}
+
+test "parquet writer maps boolean and float32 pages" {
+    let bb = arrow.BooleanBuilder.new()
+    bb.append(true)
+    bb.append_null()
+    bb.append(false)
+    let fb = arrow.Float32Builder.with_capacity(8)
+    fb.append(0.5)
+    fb.append(-1.0)
+    fb.append(2.0)
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("b", .Boolean, true),
+        arrow.Field.new("f", .Float32, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [bb.finish(), fb.finish()],
+    )?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.num_rows == 3
+    assert meta.leaves[0].phys_type == .Boolean
+    assert meta.leaves[1].phys_type == .Float
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.num_values == 3
+}
+
+test "parquet writer rejects empty schemas and unsupported types" {
+    let empty: arrow.Schema = arrow.Schema.new([])
+    let no_batches: Vec<arrow.RecordBatch> = []
+    let ok: bool = try { encode(empty, no_batches)?; true } catch {
+        quiver.Error.EmptySchema => false,
+        _ => ?,
+    }
+    assert !ok
+    assert physical_type_of(.Utf8) == .Some(.ByteArray)
+    assert physical_type_of(.List { item: Box.new(arrow.Field.new("x", .Int64, true)) }) == .None
+    assert physical_type_of(.Struct { fields: [] }) == .None
+}

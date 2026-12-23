@@ -1,0 +1,4 @@
+namespace quiver
+
+/// Quiver brings Arrow-backed tables and Parquet writing to Blood.
+pub const VERSION: str = "0.1.0"
