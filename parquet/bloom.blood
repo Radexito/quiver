@@ -21,18 +21,38 @@ pub struct BloomFilter {
     priv blocks: u64
 }
 
-/// Size a filter for `ndv` distinct values at about ten bits per value.
-pub fn BloomFilter.with_capacity(ndv: u64) -> BloomFilter {
+/// Number of blocks for `ndv` distinct values at about ten bits per value.
+pub fn BloomFilter.blocks_for(ndv: u64) -> u64 {
     let need_bytes: u64 = (ndv * 10 + 7) / 8
     let blocks: u64 = 1
     while blocks * 32 < need_bytes && blocks < BLOOM_MAX_BLOCKS {
         blocks <<= 1
     }
+    blocks
+}
+
+/// An empty filter with exactly `blocks` blocks.
+pub fn BloomFilter.with_blocks(blocks: u64) -> BloomFilter {
     let words: Vec<u32> = Vec.with_capacity(blocks * 8)
     for _ in 0..(blocks * 8) {
         words.push(0)
     }
     BloomFilter { words: move words, blocks: blocks }
+}
+
+/// Size a filter for `ndv` distinct values at about ten bits per value.
+pub fn BloomFilter.with_capacity(ndv: u64) -> BloomFilter {
+    BloomFilter.with_blocks(BloomFilter.blocks_for(ndv))
+}
+
+/// OR another same-sized filter into this one.
+pub fn BloomFilter.merge(mut a: BloomFilter, b: BloomFilter) fails { quiver.Error } {
+    if a.blocks != b.blocks {
+        fail .InvalidPage
+    }
+    for i in 0..a.words.len() {
+        a.words[i] |= b.words[i]
+    }
 }
 
 pub fn BloomFilter.blocks(b: BloomFilter) -> u64 {

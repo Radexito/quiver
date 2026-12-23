@@ -304,6 +304,7 @@ pub fn main() -> u8 {
                 page_version: page_version,
                 dictionary: dictionary,
                 bloom_filter: argv_has(args, "bloom"),
+                max_page_rows: if argv_has(args, "multipage") { 128 } else { 0 },
             })
         } else if args.len() >= 3 && args[0] == "convert" {
             let int96: bool = false

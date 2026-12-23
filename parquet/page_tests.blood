@@ -59,3 +59,50 @@ test "V2 pages carry nested repetition levels" {
         assert again.len() == batches.len()
     }
 }
+
+test "parquet writer splits pages and indexes each one" {
+    let b = arrow.Int64Builder.with_capacity(1000)
+    for i in 0..1000 {
+        b.append(i.to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { max_page_rows: 128 })?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let cm: ColumnMeta = meta.row_groups[0].columns[0].clone()
+    let oi: OffsetIndex = read_offset_index(bytes, cm)?
+    assert oi.page_locations.len() == 8
+    assert oi.page_locations[0].first_row_index == 0
+    assert oi.page_locations[1].first_row_index == 128
+    assert oi.page_locations[7].first_row_index == 896
+    let ci: ColumnIndex = read_column_index(bytes, cm)?
+    assert ci.min_values.len() == 8
+
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.len() == 1000
+            assert p.i64_at(0) == 0 && p.i64_at(999) == 999
+        },
+        _ => assert false,
+    }
+
+    // Page skipping on our own multi-page file.
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 500 } })
+    let mask: Vec<bool> = page_mask_for(bytes, meta, 0, filters[0])
+    let kept: u64 = 0
+    for m in mask {
+        if m {
+            kept += 1
+        }
+    }
+    assert kept == 1
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    let total: u64 = 0
+    for r in rows {
+        total += r.num_rows()
+    }
+    assert total == 1
+}

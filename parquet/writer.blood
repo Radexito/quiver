@@ -31,6 +31,8 @@ pub struct Options {
     pub page_version: PageVersion = .V1
     pub dictionary: DictionaryMode = .Auto
     pub bloom_filter: bool = false
+    /// Maximum rows per data page (0 keeps one page per column chunk).
+    pub max_page_rows: u64 = 0
 }
 
 /// Nanoseconds in one Julian day.
@@ -93,13 +95,31 @@ struct ChunkInfo {
     path: Vec<str>
     dict_offset: Option<u64>
     chunk_start: u64
-    data_offset: u64
     chunk_len: u64
-    page_len: u64
     entries: u64
-    stats: EncodedStats
-    bloom_bytes: std.bytes.Bytes
+    page_offsets: Vec<u64>
+    page_sizes: Vec<u64>
+    page_first_rows: Vec<u64>
+    page_entries: Vec<u64>
+    page_stats: Vec<EncodedStats>
     bloom_at: Option<(u64, u64)>
+}
+
+fn ChunkInfo.new(spec: LeafSpec) -> ChunkInfo {
+    ChunkInfo {
+        phys_type: spec.phys_type,
+        path: spec.path.clone(),
+        dict_offset: .None,
+        chunk_start: 0,
+        chunk_len: 0,
+        entries: 0,
+        page_offsets: [],
+        page_sizes: [],
+        page_first_rows: [],
+        page_entries: [],
+        page_stats: [],
+        bloom_at: .None,
+    }
 }
 
 /// One written row group.
@@ -500,19 +520,20 @@ priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64
     for _ in 0..specs.len() {
         leaves.push(move LeafWriter.new())
     }
+    let nrows: u64 = batch.num_rows()
     for c in 0..roots.len() {
         let col: view arrow.Array = batch.column(c)
         match roots[c] {
-            .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
+            .Leaf { .. } => emit_flat_leaf(col, roots[c], 0, nrows, mut leaves)?,
             .List { .. } => match col {
-                .List(l) => emit_list_primitive(l, roots[c], mut leaves)?,
-                _ => for row in 0..batch.num_rows() {
+                .List(l) => emit_list_primitive(l, roots[c], 0, nrows, mut leaves)?,
+                _ => for row in 0..nrows {
                     emit_array(col, row, roots[c], 0, 0, mut leaves)?
                 },
             },
             .Struct { .. } => match col {
-                .Struct(st) => emit_struct_primitive(st, roots[c], mut leaves)?,
-                _ => for row in 0..batch.num_rows() {
+                .Struct(st) => emit_struct_primitive(st, roots[c], 0, nrows, mut leaves)?,
+                _ => for row in 0..nrows {
                     emit_array(col, row, roots[c], 0, 0, mut leaves)?
                 },
             },
@@ -593,124 +614,163 @@ priv fn encode_row_group(
     options: Options,
     mut out: std.bytes.Bytes,
 ) -> GroupInfo fails { quiver.Error } {
-    let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
-    for _ in 0..specs.len() {
-        leaves.push(move LeafWriter.new())
+    let nrows: u64 = batch.num_rows()
+    let limit: u64 = if options.max_page_rows == 0 || options.max_page_rows >= nrows {
+        nrows
+    } else {
+        options.max_page_rows
     }
-    for c in 0..roots.len() {
-        let col: view arrow.Array = batch.column(c)
-        match roots[c] {
-            .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
-            .List { .. } => match col {
-                .List(l) => emit_list_primitive(l, roots[c], mut leaves)?,
-                _ => for row in 0..batch.num_rows() {
-                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
-                },
-            },
-            .Struct { .. } => match col {
-                .Struct(st) => emit_struct_primitive(st, roots[c], mut leaves)?,
-                _ => for row in 0..batch.num_rows() {
-                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
-                },
-            },
+    let single_page: bool = limit >= nrows
+    // One writer per leaf per page, grouped per leaf so chunks stay contiguous.
+    let page_writers: Vec<Vec<LeafWriter>> = Vec.with_capacity(specs.len())
+    let infos: Vec<ChunkInfo> = Vec.with_capacity(specs.len())
+    for c in 0..specs.len() {
+        page_writers.push(move [])
+        infos.push(move ChunkInfo.new(specs[c]))
+    }
+    let row: u64 = 0
+    while row < nrows {
+        let end: u64 = if row + limit > nrows { nrows } else { row + limit }
+        let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
+        for _ in 0..specs.len() {
+            leaves.push(move LeafWriter.new())
         }
+        for c in 0..roots.len() {
+            let col: view arrow.Array = batch.column(c)
+            match roots[c] {
+                .Leaf { .. } => emit_flat_leaf(col, roots[c], row, end, mut leaves)?,
+                .List { .. } => match col {
+                    .List(l) => emit_list_primitive(l, roots[c], row, end, mut leaves)?,
+                    _ => for rr in row..end {
+                        emit_array(col, rr, roots[c], 0, 0, mut leaves)?
+                    },
+                },
+                .Struct { .. } => match col {
+                    .Struct(st) => emit_struct_primitive(st, roots[c], row, end, mut leaves)?,
+                    _ => for rr in row..end {
+                        emit_array(col, rr, roots[c], 0, 0, mut leaves)?
+                    },
+                },
+            }
+        }
+        let li: u64 = 0
+        for lw in move leaves {
+            infos[li].page_first_rows.push(row)
+            page_writers[li].push(move lw)
+            li += 1
+        }
+        row = end
     }
-    let chunks: Vec<ChunkInfo> = Vec.with_capacity(specs.len())
     let total_uncompressed: i64 = 0
-    let c: u64 = 0
-    for lw in move leaves {
-        let entries: u64 = lw.entries
-        let stats: EncodedStats = compute_stats(lw, specs[c])
-        let bloom_bytes: std.bytes.Bytes = if options.bloom_filter {
-            build_bloom(lw, specs[c]) ?? std.bytes.Bytes.new()
-        } else {
-            std.bytes.Bytes.new()
-        }
-        if options.dictionary == .Auto {
-            let _ = lw.try_dictionary(specs[c])
-        }
-        let pages: EncodedPages = encode_pages(move lw, specs[c], options.page_version == .V2)
+    let has_bloom: Vec<bool> = Vec.with_capacity(specs.len())
+    let blooms: Vec<BloomFilter> = Vec.with_capacity(specs.len())
+    for _ in 0..specs.len() {
+        has_bloom.push(false)
+        blooms.push(move BloomFilter.with_blocks(BloomFilter.blocks_for(nrows)))
+    }
+    for leaf in 0..specs.len() {
         let chunk_start: u64 = out.len()
-        let dict_offset: Option<u64> = if pages.dict_len > 0 {
-            let dict_uncomp: u64 = pages.dict_body.len()
-            let dict_comp: std.bytes.Bytes = compress_page(move pages.dict_body, options.compression)?
-            let dh: std.bytes.Bytes = encode_dictionary_page_header(
-                pages.dict_len.to_i32(),
-                dict_uncomp.to_i32(),
-                dict_comp.len().to_i32(),
-            )
-            out.push_bytes(dh.view_of())
-            out.push_bytes(dict_comp)
-            total_uncompressed += dh.len().to_i64() + dict_uncomp.to_i64()
-            .Some(chunk_start)
-        } else {
-            .None
+        let wrote_dict: bool = false
+        for p in 0..page_writers[leaf].len() {
+            let lw: LeafWriter = std.mem.replace(mut page_writers[leaf][p], LeafWriter.new())
+            if lw.entries == 0 && !lw.dict_set {
+                continue
+            }
+            let entries: u64 = lw.entries
+            let stats: EncodedStats = compute_stats(lw, specs[leaf])
+            if options.bloom_filter {
+                match build_bloom(lw, specs[leaf], BloomFilter.blocks_for(nrows)) {
+                    .Some(bf) => {
+                        if has_bloom[leaf] {
+                            blooms[leaf].merge(bf)?
+                        } else {
+                            blooms[leaf] = move bf
+                            has_bloom[leaf] = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if options.dictionary == .Auto && single_page {
+                let _ = lw.try_dictionary(specs[leaf])
+            }
+            if !wrote_dict && lw.dict_set && lw.dict_len > 0 {
+                let dict_uncomp: u64 = lw.dict_values.len()
+                let dict_comp: std.bytes.Bytes = compress_page(lw.dict_values.clone(), options.compression)?
+                let dh: std.bytes.Bytes = encode_dictionary_page_header(
+                    lw.dict_len.to_i32(),
+                    dict_uncomp.to_i32(),
+                    dict_comp.len().to_i32(),
+                )
+                out.push_bytes(dh.view_of())
+                out.push_bytes(dict_comp)
+                total_uncompressed += dh.len().to_i64() + dict_uncomp.to_i64()
+                infos[leaf].dict_offset = .Some(chunk_start)
+                wrote_dict = true
+            }
+            let pages: EncodedPages = encode_pages(move lw, specs[leaf], options.page_version == .V2)
+            let page_at: u64 = out.len()
+            let enc: parquet.Encoding = if pages.dict_len > 0 { .RleDictionary } else { .Plain }
+            let page_rows: u64 = if p + 1 < infos[leaf].page_first_rows.len() {
+                infos[leaf].page_first_rows[p + 1] - infos[leaf].page_first_rows[p]
+            } else {
+                nrows - infos[leaf].page_first_rows[p]
+            }
+            if options.page_version == .V2 {
+                let values_uncomp: u64 = pages.data_body.len()
+                let values_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
+                let uncomp_len: u64 = pages.levels.len() + values_uncomp
+                let comp_len: u64 = pages.levels.len() + values_comp.len()
+                let dh: std.bytes.Bytes = encode_data_page_v2_header(
+                    entries.to_i32(),
+                    pages.num_nulls.to_i32(),
+                    page_rows.to_i32(),
+                    enc,
+                    pages.def_len.to_i32(),
+                    pages.rep_len.to_i32(),
+                    options.compression != .Uncompressed,
+                    uncomp_len.to_i32(),
+                    comp_len.to_i32(),
+                )
+                out.push_bytes(dh.view_of())
+                out.push_bytes(pages.levels.view_of())
+                out.push_bytes(values_comp)
+                total_uncompressed += dh.len().to_i64() + uncomp_len.to_i64()
+            } else {
+                let data_uncomp: u64 = pages.data_body.len()
+                let data_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
+                let dh: std.bytes.Bytes = encode_data_page_header(
+                    entries.to_i32(),
+                    data_uncomp.to_i32(),
+                    data_comp.len().to_i32(),
+                    enc,
+                )
+                out.push_bytes(dh.view_of())
+                out.push_bytes(data_comp)
+                total_uncompressed += dh.len().to_i64() + data_uncomp.to_i64()
+            }
+            infos[leaf].page_offsets.push(page_at)
+            infos[leaf].page_sizes.push(out.len() - page_at)
+            infos[leaf].page_entries.push(entries)
+            infos[leaf].page_stats.push(move stats)
+            infos[leaf].entries += entries
         }
-        let data_offset: u64 = out.len()
-        let enc: parquet.Encoding = if dict_offset is .Some(_) { .RleDictionary } else { .Plain }
-        if options.page_version == .V2 {
-            let values_uncomp: u64 = pages.data_body.len()
-            let values_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
-            let uncomp_len: u64 = pages.levels.len() + values_uncomp
-            let comp_len: u64 = pages.levels.len() + values_comp.len()
-            let dh: std.bytes.Bytes = encode_data_page_v2_header(
-                entries.to_i32(),
-                pages.num_nulls.to_i32(),
-                batch.num_rows().to_i32(),
-                enc,
-                pages.def_len.to_i32(),
-                pages.rep_len.to_i32(),
-                options.compression != .Uncompressed,
-                uncomp_len.to_i32(),
-                comp_len.to_i32(),
-            )
-            out.push_bytes(dh.view_of())
-            out.push_bytes(pages.levels.view_of())
-            out.push_bytes(values_comp)
-            total_uncompressed += dh.len().to_i64() + uncomp_len.to_i64()
-        } else {
-            let data_uncomp: u64 = pages.data_body.len()
-            let data_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
-            let dh: std.bytes.Bytes = encode_data_page_header(
-                entries.to_i32(),
-                data_uncomp.to_i32(),
-                data_comp.len().to_i32(),
-                enc,
-            )
-            out.push_bytes(dh.view_of())
-            out.push_bytes(data_comp)
-            total_uncompressed += dh.len().to_i64() + data_uncomp.to_i64()
-        }
-        let chunk_len: u64 = out.len() - chunk_start
-        let page_len: u64 = out.len() - data_offset
-        chunks.push(move ChunkInfo {
-            phys_type: specs[c].phys_type,
-            path: specs[c].path.clone(),
-            dict_offset: dict_offset,
-            chunk_start: chunk_start,
-            data_offset: data_offset,
-            chunk_len: chunk_len,
-            page_len: page_len,
-            entries: entries,
-            stats: move stats,
-            bloom_bytes: move bloom_bytes,
-            bloom_at: .None,
-        })
-        c += 1
+        infos[leaf].chunk_start = chunk_start
+        infos[leaf].chunk_len = out.len() - chunk_start
     }
     // Bloom filters sit between row groups, as the format allows.
-    for i in 0..chunks.len() {
-        if chunks[i].bloom_bytes.len() > 0 {
+    for i in 0..infos.len() {
+        if has_bloom[i] {
+            let bytes: std.bytes.Bytes = blooms[i].to_bytes()
             let at: u64 = out.len()
-            out.push_bytes(chunks[i].bloom_bytes.view_of())
-            chunks[i].bloom_at = .Some((at, chunks[i].bloom_bytes.len()))
-            chunks[i].bloom_bytes.clear()
+            out.push_bytes(bytes.view_of())
+            infos[i].bloom_at = .Some((at, bytes.len()))
         }
     }
     GroupInfo {
-        chunks: move chunks,
+        chunks: move infos,
         total_uncompressed: total_uncompressed,
-        num_rows: batch.num_rows(),
+        num_rows: nrows,
     }
 }
 
@@ -746,32 +806,54 @@ priv fn write_offset_indexes(groups: [GroupInfo], mut out: std.bytes.Bytes) -> V
     move locs
 }
 
-/// Thrift `ColumnIndex` for a one-page column chunk.
+/// Chunk-level `Statistics`: exact for one page, null count only for many.
+priv fn encode_chunk_statistics(chunk: ChunkInfo) -> std.bytes.Bytes {
+    if chunk.page_stats.len() == 1 {
+        return encode_statistics(chunk.page_stats[0])
+    }
+    let nulls: i64 = 0
+    for p in 0..chunk.page_stats.len() {
+        nulls += chunk.page_stats[p].null_count
+    }
+    let w = CompactWriter.new()
+    w.i64_field(3, nulls)
+    w.stop()
+    w.into_bytes()
+}
+
+/// Thrift `ColumnIndex` for a column chunk.
 priv fn encode_column_index(chunk: ChunkInfo) -> std.bytes.Bytes {
-    let is_null_page: bool = chunk.stats.null_count >= chunk.entries.to_i64()
-    let null_pages: [bool] = [is_null_page]
-    let min_values: [std.bytes.Bytes] = [chunk.stats.min_bytes.clone()]
-    let max_values: [std.bytes.Bytes] = [chunk.stats.max_bytes.clone()]
-    let null_counts: [i64] = [chunk.stats.null_count]
+    let null_pages: Vec<bool> = Vec.with_capacity(chunk.page_stats.len())
+    let min_values: Vec<std.bytes.Bytes> = Vec.with_capacity(chunk.page_stats.len())
+    let max_values: Vec<std.bytes.Bytes> = Vec.with_capacity(chunk.page_stats.len())
+    let null_counts: Vec<i64> = Vec.with_capacity(chunk.page_stats.len())
+    for p in 0..chunk.page_stats.len() {
+        null_pages.push(chunk.page_stats[p].null_count >= chunk.page_entries[p].to_i64())
+        min_values.push(chunk.page_stats[p].min_bytes.clone())
+        max_values.push(chunk.page_stats[p].max_bytes.clone())
+        null_counts.push(chunk.page_stats[p].null_count)
+    }
     let ci = CompactWriter.new()
-    ci.bool_list_field(1, null_pages)
+    ci.bool_list_field(1, null_pages.view_of())
     ci.binary_list_field(2, min_values)
     ci.binary_list_field(3, max_values)
     ci.i32_field(4, 0)
-    ci.i64_list_field(5, null_counts)
+    ci.i64_list_field(5, null_counts.view_of())
     ci.stop()
     ci.into_bytes()
 }
 
-/// Thrift `OffsetIndex` for a one-page column chunk.
+/// Thrift `OffsetIndex` for a column chunk.
 priv fn encode_offset_index(chunk: ChunkInfo) -> std.bytes.Bytes {
-    let pl = CompactWriter.new()
-    pl.i64_field(1, chunk.data_offset.to_i64())
-    pl.i32_field(2, chunk.page_len.to_i32())
-    pl.i64_field(3, 0)
-    pl.stop()
-    let pages: Vec<std.bytes.Bytes> = []
-    pages.push(move pl.into_bytes())
+    let pages: Vec<std.bytes.Bytes> = Vec.with_capacity(chunk.page_offsets.len())
+    for p in 0..chunk.page_offsets.len() {
+        let pl = CompactWriter.new()
+        pl.i64_field(1, chunk.page_offsets[p].to_i64())
+        pl.i32_field(2, chunk.page_sizes[p].to_i32())
+        pl.i64_field(3, chunk.page_first_rows[p].to_i64())
+        pl.stop()
+        pages.push(move pl.into_bytes())
+    }
     let oi = CompactWriter.new()
     oi.struct_list_field(1, pages)
     oi.stop()
@@ -792,6 +874,8 @@ priv fn bulk_width(dt: arrow.DataType) -> Option<u64> {
 priv fn emit_flat_leaf(
     arr: arrow.Array,
     node: Emit,
+    start: u64,
+    end: u64,
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     let leaf_id: u64 = match node {
@@ -804,9 +888,9 @@ priv fn emit_flat_leaf(
     }
     let pt: parquet.PhysicalType = leaf_physical(node)?
     let def_max: u32 = if nullable { 1 } else { 0 }
-    let n: u64 = arr.len()
+    let n: u64 = end - start
     if arr is .Dictionary(_) {
-        for row in 0..n {
+        for row in start..end {
             emit_array(arr, row, node, 0, 0, mut leaves)?
         }
         return
@@ -823,11 +907,11 @@ priv fn emit_flat_leaf(
                 let width: Option<u64> = if pt == .Int96 { .None } else { bulk_width(a.data_type()) }
                 match width {
                     .Some(w) => {
-                        let off: u64 = a.offset()
+                        let off: u64 = a.offset() + start
                         let raw: [u8] = a.raw_values()
                         leaves[leaf_id].values.push_bytes(raw[off * w..(off + n) * w])
                     },
-                    .None => for i in 0..n {
+                    .None => for i in start..end {
                         if pt == .Int96 {
                             push_int96(mut leaves[leaf_id].values, a.i64_at(i))
                         } else {
@@ -837,9 +921,9 @@ priv fn emit_flat_leaf(
                 }
             },
             .Boolean(a) => {
-                leaves[leaf_id].bool_bits.push_bits_from(a.values_bytes(), a.offset(), n)
+                leaves[leaf_id].bool_bits.push_bits_from(a.values_bytes(), a.offset() + start, n)
             },
-            .Binary(a) => for i in 0..n {
+            .Binary(a) => for i in start..end {
                 let xs: [u8] = a.bytes_at(i)
                 if xs.len() > 4_294_967_295 {
                     fail .ValueTooLarge
@@ -847,14 +931,14 @@ priv fn emit_flat_leaf(
                 leaves[leaf_id].values.push_u32_le(xs.len().to_u32())
                 leaves[leaf_id].values.push_bytes(xs)
             },
-            .FixedSizeBinary(a) => for i in 0..n {
+            .FixedSizeBinary(a) => for i in start..end {
                 leaves[leaf_id].values.push_bytes(a.bytes_at(i))
             },
             _ => fail .UnsupportedType,
         }
         return
     }
-    for i in 0..n {
+    for i in start..end {
         let valid: bool = arr.is_valid(i)
         leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
         if valid {
@@ -905,10 +989,11 @@ priv fn emit_struct_child(
     struct_nullable: bool,
     child_nullable: bool,
     pt: parquet.PhysicalType,
+    start: u64,
+    end: u64,
 ) fails { quiver.Error } {
-    let n: u64 = s.len()
     match child {
-        .Primitive(a) => for row in 0..n {
+        .Primitive(a) => for row in start..end {
             let sv: bool = !struct_nullable || s.is_valid(row)
             let cv: bool = sv && a.is_valid(row)
             if sv && !cv && !child_nullable {
@@ -923,7 +1008,7 @@ priv fn emit_struct_child(
                 }
             }
         },
-        .Binary(a) => for row in 0..n {
+        .Binary(a) => for row in start..end {
             let sv: bool = !struct_nullable || s.is_valid(row)
             let cv: bool = sv && a.is_valid(row)
             if sv && !cv && !child_nullable {
@@ -939,7 +1024,7 @@ priv fn emit_struct_child(
                 w.values.push_bytes(xs)
             }
         },
-        .Boolean(a) => for row in 0..n {
+        .Boolean(a) => for row in start..end {
             let sv: bool = !struct_nullable || s.is_valid(row)
             let cv: bool = sv && a.is_valid(row)
             if sv && !cv && !child_nullable {
@@ -960,6 +1045,8 @@ priv fn emit_struct_child_node(
     child: arrow.Array,
     node: Emit,
     struct_nullable: bool,
+    start: u64,
+    end: u64,
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     match node {
@@ -970,6 +1057,8 @@ priv fn emit_struct_child_node(
             struct_nullable,
             nullable,
             phys_type,
+            start,
+            end,
         )?,
         _ => fail .UnsupportedSchema,
     }
@@ -979,6 +1068,8 @@ priv fn emit_struct_child_node(
 priv fn emit_struct_primitive(
     s: arrow.StructArray,
     node: Emit,
+    start: u64,
+    end: u64,
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     let children: [Emit] = match node {
@@ -997,13 +1088,13 @@ priv fn emit_struct_primitive(
         }
     }
     if !all_leaves {
-        for row in 0..s.len() {
+        for row in start..end {
             emit_struct(s, row, node, 0, 0, mut leaves)?
         }
         return
     }
     for i in 0..children.len() {
-        emit_struct_child_node(s, s.column(i), children[i], struct_nullable, mut leaves)?
+        emit_struct_child_node(s, s.column(i), children[i], struct_nullable, start, end, mut leaves)?
     }
 }
 
@@ -1014,12 +1105,14 @@ priv fn emit_struct_primitive(
 priv fn emit_list_primitive(
     l: arrow.ListArray,
     node: Emit,
+    start: u64,
+    end: u64,
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     let info = match list_item_leaf(node) {
         .Some(x) => x,
         .None => {
-            for row in 0..l.len() {
+            for row in start..end {
                 emit_list(l, row, node, 0, 0, mut leaves)?
             }
             return
@@ -1033,7 +1126,7 @@ priv fn emit_list_primitive(
     let child: view arrow.Array = l.values()
     match child {
         .Primitive(a) => {
-            for row in 0..l.len() {
+            for row in start..end {
                 if list_nullable && !l.is_valid(row) {
                     leaves[leaf_id].push_entry(0, 0)
                     continue
@@ -1385,11 +1478,11 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPa
 
 /// Build a bloom filter over a leaf's plain values, or None for types
 /// without one.
-priv fn build_bloom(lw: LeafWriter, spec: LeafSpec) -> Option<std.bytes.Bytes> {
+priv fn build_bloom(lw: LeafWriter, spec: LeafSpec, blocks: u64) -> Option<BloomFilter> {
     if spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray {
         return .None
     }
-    let bf = BloomFilter.with_capacity(lw.entries)
+    let bf = BloomFilter.with_blocks(blocks)
     if spec.phys_type == .ByteArray {
         let src: [u8] = lw.values.view_of()
         let pos: u64 = 0
@@ -1423,7 +1516,7 @@ priv fn build_bloom(lw: LeafWriter, spec: LeafSpec) -> Option<std.bytes.Bytes> {
             vi += 1
         }
     }
-    .Some(bf.to_bytes())
+    .Some(move bf)
 }
 
 /// Column statistics for the footer.
@@ -1755,12 +1848,12 @@ priv fn encode_column_chunk(
     cm.i64_field(5, chunk.entries.to_i64())
     cm.i64_field(6, chunk.chunk_len.to_i64())
     cm.i64_field(7, chunk.chunk_len.to_i64())
-    cm.i64_field(9, chunk.data_offset.to_i64())
+    cm.i64_field(9, chunk.page_offsets[0].to_i64())
     match chunk.dict_offset {
         .Some(d) => cm.i64_field(11, d.to_i64()),
         .None => {},
     }
-    cm.struct_field(12, encode_statistics(chunk.stats))
+    cm.struct_field(12, encode_chunk_statistics(chunk))
     match chunk.bloom_at {
         .Some((at, len)) => {
             cm.i64_field(14, at.to_i64())
