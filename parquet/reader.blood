@@ -1,0 +1,549 @@
+namespace quiver.parquet
+
+/// Decoded Parquet `PageHeader` (the fields the reader needs).
+@derive(Copy, Eq, Show)
+pub struct PageHeader {
+    pub page_type: i32
+    pub uncompressed_page_size: i32
+    pub compressed_page_size: i32
+    pub num_values: i32
+    pub encoding: i32
+    pub def_level_encoding: i32
+    pub rep_level_encoding: i32
+    pub num_nulls: i32
+    pub num_rows: i32
+    pub def_levels_byte_length: i32
+    pub rep_levels_byte_length: i32
+    pub is_compressed: bool
+    pub is_v2: bool
+}
+
+/// Parse a `PageHeader` at `start`, returning it and the body offset.
+pub fn parse_page_header(data: [u8], start: u64) -> (PageHeader, u64) fails { quiver.Error } {
+    let r = CompactReader.new(start, data.len())
+    let last_id: i16 = 0
+    let ph = PageHeader {
+        page_type: -1,
+        uncompressed_page_size: -1,
+        compressed_page_size: -1,
+        num_values: 0,
+        encoding: 0,
+        def_level_encoding: 3,
+        rep_level_encoding: 3,
+        num_nulls: 0,
+        num_rows: 0,
+        def_levels_byte_length: 0,
+        rep_levels_byte_length: 0,
+        is_compressed: true,
+        is_v2: false,
+    }
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            break
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            ph.page_type = read_i32(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            ph.uncompressed_page_size = read_i32(data, mut r)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
+            ph.compressed_page_size = read_i32(data, mut r)?
+        } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
+            let _ = read_i32(data, mut r)?
+        } else if fh.field_id == 5 && fh.wire_type == CT_STRUCT {
+            read_data_page_v1(data, mut r, mut ph)?
+        } else if fh.field_id == 7 && fh.wire_type == CT_STRUCT {
+            read_dictionary_page(data, mut r, mut ph)?
+        } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            read_data_page_v2(data, mut r, mut ph)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+    if ph.page_type < 0 || ph.uncompressed_page_size < 0 || ph.compressed_page_size < 0 {
+        fail .InvalidPage
+    }
+    (ph, r.pos())
+}
+
+priv fn read_data_page_v1(data: [u8], mut r: CompactReader, mut ph: PageHeader) fails { quiver.Error } {
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            ph.num_values = read_i32(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            ph.encoding = read_i32(data, mut r)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
+            ph.def_level_encoding = read_i32(data, mut r)?
+        } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
+            ph.rep_level_encoding = read_i32(data, mut r)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+}
+
+priv fn read_data_page_v2(data: [u8], mut r: CompactReader, mut ph: PageHeader) fails { quiver.Error } {
+    ph.is_v2 = true
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            ph.num_values = read_i32(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            ph.num_nulls = read_i32(data, mut r)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
+            ph.num_rows = read_i32(data, mut r)?
+        } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
+            ph.encoding = read_i32(data, mut r)?
+        } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
+            ph.def_levels_byte_length = read_i32(data, mut r)?
+        } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
+            ph.rep_levels_byte_length = read_i32(data, mut r)?
+        } else if fh.field_id == 7 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
+            ph.is_compressed = fh.wire_type == CT_BOOL_TRUE
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+}
+
+priv fn read_dictionary_page(data: [u8], mut r: CompactReader, mut ph: PageHeader) fails { quiver.Error } {
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            ph.num_values = read_i32(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            ph.encoding = read_i32(data, mut r)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+}
+
+/// Accumulates bits least-significant first into a byte buffer.
+struct BitSink {
+    priv bytes: std.bytes.Bytes
+    priv acc: u64
+    priv n: u64
+}
+
+fn BitSink.new() -> BitSink {
+    BitSink { bytes: std.bytes.Bytes.new(), acc: 0, n: 0 }
+}
+
+fn BitSink.push(mut s: BitSink, bit: bool) {
+    if bit {
+        s.acc |= 1 << s.n
+    }
+    s.n += 1
+    if s.n == 8 {
+        s.bytes.push_byte(s.acc.to_u8())
+        s.acc = 0
+        s.n = 0
+    }
+}
+
+fn BitSink.finish(move s: BitSink) -> std.bytes.Bytes {
+    if s.n > 0 {
+        s.bytes.push_byte(s.acc.to_u8())
+    }
+    move s.bytes
+}
+
+/// Read bit `bit` of `data`, least-significant bit first.
+priv fn get_bit(data: [u8], bit: u64) -> bool {
+    ((data[bit / 8].to_u64() >> (bit % 8)) & 1) == 1
+}
+
+/// Bounds-checked unsigned LEB128 over a slice.
+@overflow(wrap)
+priv fn read_uleb(src: [u8], pos_in: u64) -> (u64, u64) fails { quiver.Error } {
+    let pos: u64 = pos_in
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= src.len() {
+            fail .Truncated
+        }
+        let b: u8 = src[pos]
+        pos += 1
+        result |= (b & 127).to_u64() << shift
+        if (b & 128) == 0 {
+            return (result, pos)
+        }
+        shift += 7
+        if shift > 63 {
+            fail .InvalidThrift
+        }
+    }
+}
+
+/// Read `width` little-endian bytes as an unsigned value.
+priv fn read_le_width(src: [u8], pos: u64, width: u64) -> u32 {
+    let v: u64 = 0
+    for i in 0..width {
+        v |= src[pos + i].to_u64() << (i * 8)
+    }
+    v.to_u32()
+}
+
+/// Decode a Parquet RLE/bit-packed hybrid stream into `count` values.
+priv fn decode_rle_hybrid(
+    src: [u8],
+    bit_width: u64,
+    count: u64,
+    mut out: Vec<u32>,
+) fails { quiver.Error } {
+    out.clear()
+    if bit_width == 0 {
+        for _ in 0..count {
+            out.push(0)
+        }
+        return
+    }
+    let pos: u64 = 0
+    let byte_width: u64 = (bit_width + 7) / 8
+    while out.len() < count {
+        let (hdr, next) = read_uleb(src, pos)?
+        pos = next
+        if (hdr & 1) == 0 {
+            let run: u64 = hdr >> 1
+            if run == 0 || byte_width > src.len() - pos {
+                fail .InvalidThrift
+            }
+            let val: u32 = read_le_width(src, pos, byte_width)
+            pos += byte_width
+            let remaining: u64 = count - out.len()
+            let take: u64 = if run < remaining { run } else { remaining }
+            for _ in 0..take {
+                out.push(val)
+            }
+        } else {
+            let groups: u64 = hdr >> 1
+            if groups == 0 {
+                fail .InvalidThrift
+            }
+            let need_bits: u64 = groups * 8 * bit_width
+            if (src.len() - pos) * 8 < need_bits {
+                fail .Truncated
+            }
+            let bit_buf: u64 = 0
+            let bits: u64 = 0
+            let mask: u64 = (1 << bit_width) - 1
+            for _ in 0..(groups * 8) {
+                while bits < bit_width {
+                    bit_buf |= src[pos].to_u64() << bits
+                    pos += 1
+                    bits += 8
+                }
+                let v: u64 = bit_buf & mask
+                bit_buf >>= bit_width
+                bits -= bit_width
+                if out.len() < count {
+                    out.push(v.to_u32())
+                }
+            }
+        }
+    }
+}
+
+/// Split a V1 data page body into definition levels; returns the values offset.
+priv fn decode_v1_levels(body: [u8], nvals: u64, mut defs: Vec<u32>) -> u64 fails { quiver.Error } {
+    if body.len() < 4 {
+        fail .Truncated
+    }
+    let def_len: u64 = std.bytes.load_u32_le(body, 0).to_u64()
+    if def_len > body.len() - 4 {
+        fail .Truncated
+    }
+    decode_rle_hybrid(body[4..4 + def_len], 1, nvals, mut defs)?
+    4 + def_len
+}
+
+/// Whether leaf `i` is annotated as UTF-8 text.
+priv fn is_utf8_leaf(meta: parquet.FileMetaData, i: u64) -> bool {
+    if i + 1 >= meta.schema.len() {
+        return false
+    }
+    match meta.schema[i + 1].converted_type {
+        .Some(ct) => ct == 0 || ct == 19,
+        .None => false,
+    }
+}
+
+/// Arrow schema for a flat Parquet file.
+pub fn decode_schema(meta: parquet.FileMetaData) -> arrow.Schema fails { quiver.Error } {
+    if meta.leaves.is_empty() {
+        fail .EmptySchema
+    }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(meta.leaves.len())
+    for i in 0..meta.leaves.len() {
+        let pt: parquet.PhysicalType = meta.leaves[i].phys_type
+        let dt: arrow.DataType = match pt {
+            .Boolean => .Boolean,
+            .Int32 => if meta.leaves[i].is_unsigned { .UInt32 } else { .Int32 },
+            .Int64 => if meta.leaves[i].is_unsigned { .UInt64 } else { .Int64 },
+            .Float => .Float32,
+            .Double => .Float64,
+            .ByteArray => if is_utf8_leaf(meta, i) { .Utf8 } else { .Binary },
+            _ => fail .UnsupportedType,
+        }
+        fields.push(arrow.Field.new(
+            meta.leaves[i].name.clone(),
+            move dt,
+            meta.leaves[i].repetition == .Optional,
+        ))
+    }
+    arrow.Schema.new(move fields)
+}
+
+/// Decode one column chunk of PLAIN-encoded, uncompressed V1 pages.
+priv fn decode_column(
+    chunk: [u8],
+    total_values: u64,
+    leaf: parquet.LeafColumn,
+    is_utf8: bool,
+) -> arrow.Array fails { quiver.Error } {
+    let is_opt: bool = leaf.repetition == .Optional
+    let max_def: u32 = if is_opt { 1 } else { 0 }
+    let pt: parquet.PhysicalType = leaf.phys_type
+    let values: std.bytes.Bytes = std.bytes.Bytes.new()
+    let offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    if pt == .ByteArray {
+        offsets.push_u32_le(0)
+    }
+    let validity: BitSink = BitSink.new()
+    let value_bits: BitSink = BitSink.new()
+    let nulls: u64 = 0
+    let seen: u64 = 0
+    let pos: u64 = 0
+    let defs: Vec<u32> = []
+    while seen < total_values {
+        let (ph, body_off) = parse_page_header(chunk, pos)?
+        let comp: u64 = ph.compressed_page_size.to_u64()
+        if body_off > chunk.len() || comp > chunk.len() - body_off {
+            fail .Truncated
+        }
+        let body: [u8] = chunk[body_off..body_off + comp]
+        pos = body_off + comp
+        if ph.page_type != 0 || ph.encoding != 0 || ph.is_v2 {
+            fail quiver.Error.UnsupportedEncoding
+        }
+        let nvals: u64 = ph.num_values.to_u64()
+        if nvals == 0 || nvals > total_values - seen {
+            fail .InvalidPage
+        }
+        defs.clear()
+        let voff: u64 = if is_opt { decode_v1_levels(body, nvals, mut defs)? } else { 0 }
+        let page_nulls: u64 = 0
+        for i in 0..nvals {
+            let valid: bool = max_def == 0 || defs[i] == max_def
+            validity.push(valid)
+            if !valid {
+                page_nulls += 1
+            }
+        }
+        nulls += page_nulls
+        if pt == .Boolean {
+            let k: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    value_bits.push(get_bit(body, voff * 8 + k))
+                    k += 1
+                } else {
+                    value_bits.push(false)
+                }
+            }
+        } else if pt == .Int32 || pt == .Float {
+            let vpos: u64 = voff
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > body.len() || body.len() - vpos < 4 {
+                        fail .Truncated
+                    }
+                    values.push_bytes(body[vpos..vpos + 4])
+                    vpos += 4
+                } else {
+                    values.push_u32_le(0)
+                }
+            }
+        } else if pt == .Int64 || pt == .Double {
+            let vpos: u64 = voff
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > body.len() || body.len() - vpos < 8 {
+                        fail .Truncated
+                    }
+                    values.push_bytes(body[vpos..vpos + 8])
+                    vpos += 8
+                } else {
+                    values.push_u64_le(0)
+                }
+            }
+        } else if pt == .ByteArray {
+            let vpos: u64 = voff
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > body.len() || body.len() - vpos < 4 {
+                        fail .Truncated
+                    }
+                    let slen: u64 = std.bytes.load_u32_le(body, vpos).to_u64()
+                    vpos += 4
+                    if slen > body.len() - vpos {
+                        fail .Truncated
+                    }
+                    values.push_bytes(body[vpos..vpos + slen])
+                    vpos += slen
+                }
+                offsets.push_u32_le(values.len().to_u32())
+            }
+        } else {
+            fail .UnsupportedType
+        }
+        seen += nvals
+    }
+    let len: u64 = total_values
+    let null_buf: arrow.NullBuffer = if nulls > 0 {
+        try {
+            arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(validity.finish()), 0, len)?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+    } else {
+        arrow.NullBuffer.none(len)
+    }
+    match pt {
+        .Boolean => {
+            let a: arrow.BooleanArray = try {
+                arrow.BooleanArray.from_parts(arrow.Buffer.from_bytes(value_bits.finish()), null_buf, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Boolean(a)
+        },
+        .Int32 => {
+            let dt: arrow.DataType = if leaf.is_unsigned { .UInt32 } else { .Int32 }
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(dt, arrow.Buffer.from_bytes(move values), null_buf, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .Int64 => {
+            let dt: arrow.DataType = if leaf.is_unsigned { .UInt64 } else { .Int64 }
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(dt, arrow.Buffer.from_bytes(move values), null_buf, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .Float => {
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(.Float32, arrow.Buffer.from_bytes(move values), null_buf, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .Double => {
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(.Float64, arrow.Buffer.from_bytes(move values), null_buf, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .ByteArray => {
+            let kind: arrow.BinaryKind = if is_utf8 { .Utf8 } else { .Binary }
+            let a: arrow.BinaryArray = try {
+                arrow.BinaryArray.from_parts(
+                    kind,
+                    arrow.Buffer.from_bytes(move offsets),
+                    arrow.Buffer.from_bytes(move values),
+                    null_buf,
+                    0,
+                    len,
+                )?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Binary(a)
+        },
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Decode one row group into a record batch.
+priv fn decode_row_group(
+    file: [u8],
+    meta: parquet.FileMetaData,
+    rg: u64,
+    move schema: arrow.Schema,
+) -> arrow.RecordBatch fails { quiver.Error } {
+    let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
+    let cols: Vec<arrow.Array> = Vec.with_capacity(meta.leaves.len())
+    for c in 0..meta.leaves.len() {
+        let cm: parquet.ColumnMetaData = match meta.row_groups[rg].columns[c].meta_data.clone() {
+            .Some(m) => m,
+            .None => fail .InvalidPage,
+        }
+        if cm.codec != .Uncompressed {
+            fail .UnsupportedCodec
+        }
+        if cm.num_values.to_u64() != nrows {
+            fail .RowCountMismatch
+        }
+        let start_i: i64 = match cm.dictionary_page_offset {
+            .Some(d) => if d < cm.data_page_offset { d } else { cm.data_page_offset },
+            .None => cm.data_page_offset,
+        }
+        if start_i < 0 || cm.total_compressed_size < 0 {
+            fail .InvalidPage
+        }
+        let start: u64 = start_i.to_u64()
+        let len: u64 = cm.total_compressed_size.to_u64()
+        if start > file.len() || len > file.len() - start {
+            fail .Truncated
+        }
+        cols.push(move decode_column(file[start..start + len], nrows, meta.leaves[c], is_utf8_leaf(meta, c))?)
+    }
+    let batch: arrow.RecordBatch = try {
+        arrow.RecordBatch.new(schema, cols)?
+    } catch {
+        _ => fail .RowCountMismatch,
+    }
+    batch
+}
+
+/// Read a Parquet file into its Arrow schema and one record batch per row group.
+pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
+    let meta: parquet.FileMetaData = try {
+        parquet.read_metadata_slice(file)?
+    } catch {
+        _ => fail .InvalidPage,
+    }
+    let schema: arrow.Schema = decode_schema(meta)?
+    let batches: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
+    for rg in 0..meta.row_groups.len() {
+        batches.push(move decode_row_group(file, meta, rg, schema.clone())?)
+    }
+    (schema, batches)
+}

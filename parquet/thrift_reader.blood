@@ -1,0 +1,173 @@
+namespace quiver.parquet
+
+/// Reads Thrift compact-protocol structs from a byte slice.
+///
+/// Like `parquet.ThriftCursor`, it holds only offsets; pass the bytes to each
+/// call so no borrow is stored in the struct.
+pub struct CompactReader {
+    priv pos: u64
+    priv end: u64
+}
+
+pub fn CompactReader.new(start: u64, end: u64) -> CompactReader {
+    CompactReader { pos: start, end: end }
+}
+
+pub fn CompactReader.pos(r: CompactReader) -> u64 {
+    r.pos
+}
+
+/// One decoded field header.
+@derive(Copy, Eq, Show)
+pub struct FieldHeader {
+    pub field_id: i16
+    pub wire_type: u8
+}
+
+/// Base-128 varint, bounds checked against the reader's end.
+@overflow(wrap)
+pub fn read_varint(data: [u8], mut r: CompactReader) -> u64 fails { quiver.Error } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if r.pos >= r.end {
+            fail .Truncated
+        }
+        let byte: u8 = data[r.pos]
+        r.pos += 1
+        result |= (byte & 127).to_u64() << shift
+        if (byte & 128) == 0 {
+            return result
+        }
+        shift += 7
+        if shift > 63 {
+            fail .InvalidThrift
+        }
+    }
+}
+
+/// Undo Thrift's zigzag mapping.
+pub fn unzigzag(v: u64) -> i64 {
+    (v >> 1).to_i64() ^ -((v & 1).to_i64())
+}
+
+/// Read a field header, updating the struct's last field id.
+pub fn read_field_header(data: [u8], mut r: CompactReader, mut last_id: i16) -> FieldHeader fails { quiver.Error } {
+    if r.pos >= r.end {
+        fail .Truncated
+    }
+    let b: u8 = data[r.pos]
+    r.pos += 1
+    let ttype: u8 = b & 15
+    if ttype == CT_STOP {
+        return FieldHeader { field_id: 0, wire_type: CT_STOP }
+    }
+    let delta: u8 = b >> 4
+    let id: i16 = if delta == 0 {
+        unzigzag(read_varint(data, mut r)?).to_i16()
+    } else {
+        last_id + delta.to_i16()
+    }
+    last_id = id
+    FieldHeader { field_id: id, wire_type: ttype }
+}
+
+pub fn read_i32(data: [u8], mut r: CompactReader) -> i32 fails { quiver.Error } {
+    unzigzag(read_varint(data, mut r)?).to_i32()
+}
+
+pub fn read_i64(data: [u8], mut r: CompactReader) -> i64 fails { quiver.Error } {
+    unzigzag(read_varint(data, mut r)?)
+}
+
+/// Read a length-prefixed binary value.
+pub fn read_binary(data: [u8], mut r: CompactReader) -> Vec<u8> fails { quiver.Error } {
+    let n: u64 = read_varint(data, mut r)?
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    let out: Vec<u8> = std.slice.to_vec(data[r.pos..r.pos + n])
+    r.pos += n
+    out
+}
+
+/// A list or set header: element type and element count.
+pub fn read_list_header(data: [u8], mut r: CompactReader) -> (u8, u64) fails { quiver.Error } {
+    if r.pos >= r.end {
+        fail .Truncated
+    }
+    let b: u8 = data[r.pos]
+    r.pos += 1
+    let etype: u8 = b & 15
+    let short: u8 = b >> 4
+    let count: u64 = if short == 15 {
+        read_varint(data, mut r)?
+    } else {
+        short.to_u64()
+    }
+    (etype, count)
+}
+
+/// Skip one encoded value of `wire_type`.
+pub fn skip_field(data: [u8], mut r: CompactReader, wire_type: u8, depth: u64) fails { quiver.Error } {
+    if depth > 64 {
+        fail .InvalidThrift
+    }
+    if wire_type == CT_BOOL_TRUE || wire_type == CT_BOOL_FALSE {
+        return
+    }
+    if wire_type == CT_BYTE {
+        r.pos += 1
+    } else if wire_type == CT_I16 || wire_type == CT_I32 || wire_type == CT_I64 {
+        let _ = read_varint(data, mut r)?
+    } else if wire_type == CT_DOUBLE {
+        r.pos += 8
+    } else if wire_type == CT_BINARY {
+        let n: u64 = read_varint(data, mut r)?
+        r.pos += n
+    } else if wire_type == CT_LIST || wire_type == CT_SET {
+        let (etype, count) = read_list_header(data, mut r)?
+        for _ in 0..count {
+            skip_element(data, mut r, etype, depth + 1)?
+        }
+    } else if wire_type == CT_MAP {
+        let size: u64 = read_varint(data, mut r)?
+        if size > 0 {
+            if r.pos >= r.end {
+                fail .Truncated
+            }
+            let types: u8 = data[r.pos]
+            r.pos += 1
+            for _ in 0..size {
+                skip_element(data, mut r, types >> 4, depth + 1)?
+                skip_element(data, mut r, types & 15, depth + 1)?
+            }
+        }
+    } else if wire_type == CT_STRUCT {
+        let last_id: i16 = 0
+        loop {
+            let fh = read_field_header(data, mut r, mut last_id)?
+            if fh.wire_type == CT_STOP {
+                break
+            }
+            skip_field(data, mut r, fh.wire_type, depth + 1)?
+        }
+    } else {
+        fail .InvalidThrift
+    }
+    if r.pos > r.end {
+        fail .Truncated
+    }
+}
+
+/// Skip one list element; booleans take a byte each inside lists.
+pub fn skip_element(data: [u8], mut r: CompactReader, etype: u8, depth: u64) fails { quiver.Error } {
+    if etype == CT_BOOL_TRUE || etype == CT_BOOL_FALSE {
+        r.pos += 1
+        if r.pos > r.end {
+            fail .Truncated
+        }
+    } else {
+        skip_field(data, mut r, etype, depth)?
+    }
+}

@@ -1,0 +1,62 @@
+namespace quiver.parquet
+
+test "compact reader round-trips writer fields" {
+    let w = CompactWriter.new()
+    w.i32_field(1, -7)
+    w.i64_field(20, 123456789)
+    w.bool_field(21, false)
+    w.binary_field(22, b"hello")
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    let data: [u8] = enc.view_of()
+    let r = CompactReader.new(0, data.len())
+    let last_id: i16 = 0
+    let fh1 = read_field_header(data, mut r, mut last_id)?
+    assert fh1.field_id == 1 && fh1.wire_type == CT_I32
+    assert read_i32(data, mut r)? == -7
+    let fh2 = read_field_header(data, mut r, mut last_id)?
+    assert fh2.field_id == 20 && fh2.wire_type == CT_I64
+    assert read_i64(data, mut r)? == 123456789
+    let fh3 = read_field_header(data, mut r, mut last_id)?
+    assert fh3.field_id == 21 && fh3.wire_type == CT_BOOL_FALSE
+    let fh4 = read_field_header(data, mut r, mut last_id)?
+    assert fh4.field_id == 22 && fh4.wire_type == CT_BINARY
+    let got: Vec<u8> = read_binary(data, mut r)?
+    assert std.bytes.eq(got, b"hello")
+    let fh5 = read_field_header(data, mut r, mut last_id)?
+    assert fh5.wire_type == CT_STOP
+}
+
+test "compact reader skips nested values" {
+    let inner = CompactWriter.new()
+    inner.i32_field(1, 42)
+    inner.str_list_field(2, ["a", "bc"])
+    inner.stop()
+    let w = CompactWriter.new()
+    w.struct_field(1, inner.into_bytes())
+    w.i32_field(2, 9)
+    w.stop()
+    let enc: std.bytes.Bytes = w.into_bytes()
+    let data: [u8] = enc.view_of()
+    let r = CompactReader.new(0, data.len())
+    let last_id: i16 = 0
+    let fh1 = read_field_header(data, mut r, mut last_id)?
+    assert fh1.wire_type == CT_STRUCT
+    skip_field(data, mut r, fh1.wire_type, 1)?
+    let fh2 = read_field_header(data, mut r, mut last_id)?
+    assert fh2.field_id == 2
+    assert read_i32(data, mut r)? == 9
+}
+
+test "compact reader rejects truncated input" {
+    let data: [u8] = b"\x15"
+    let r = CompactReader.new(0, data.len())
+    let last_id: i16 = 0
+    let fh = read_field_header(data, mut r, mut last_id)?
+    assert fh.wire_type == CT_I32
+    let bad: bool = try { let _ = read_i32(data, mut r)?; true } catch {
+        quiver.Error.Truncated => false,
+        _ => ?,
+    }
+    assert !bad
+}

@@ -1,0 +1,216 @@
+namespace quiver.parquet
+
+priv fn check_i64(a: arrow.Array, want: [Option<i64>]) {
+    match a {
+        .Primitive(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.i64_at(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_i32(a: arrow.Array, want: [Option<i32>]) {
+    match a {
+        .Primitive(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.i32_at(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_u32(a: arrow.Array, want: [Option<u32>]) {
+    match a {
+        .Primitive(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.u32_at(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_f64(a: arrow.Array, want: [Option<f64>]) {
+    match a {
+        .Primitive(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.f64_at(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_f32(a: arrow.Array, want: [Option<f32>]) {
+    match a {
+        .Primitive(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.f32_at(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_bool(a: arrow.Array, want: [Option<bool>]) {
+    match a {
+        .Boolean(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert p.value(i) == v
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn check_bytes(a: arrow.Array, want: [Option<str>]) {
+    match a {
+        .Binary(p) => {
+            assert p.len() == want.len()
+            for i in 0..want.len() {
+                match want[i] {
+                    .Some(v) => {
+                        assert p.is_valid(i)
+                        assert std.bytes.eq(p.bytes_at(i), v)
+                    },
+                    .None => assert !p.is_valid(i),
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "parquet reader round-trips every supported type" {
+    let i64b = arrow.Int64Builder.new()
+    i64b.append(1)
+    i64b.append(2)
+    i64b.append(3)
+    let i32b = arrow.Int32Builder.new()
+    i32b.append(1)
+    i32b.append_null()
+    i32b.append(-3)
+    let f64b = arrow.Float64Builder.new()
+    f64b.append(1.5)
+    f64b.append_null()
+    f64b.append(-2.25)
+    let f32b = arrow.Float32Builder.with_capacity(8)
+    f32b.append(0.5)
+    f32b.append(-1.0)
+    f32b.append(2.0)
+    let boolb = arrow.BooleanBuilder.new()
+    boolb.append(true)
+    boolb.append_null()
+    boolb.append(false)
+    let strb = arrow.StringBuilder.new()
+    strb.append("a")?
+    strb.append_null()
+    strb.append("ccc")?
+    let binb = arrow.BinaryBuilder.with_capacity(8, 16)
+    binb.append(b"xy")?
+    binb.append(b"")?
+    binb.append(b"zzz")?
+    let u32b = arrow.UInt32Builder.with_capacity(8)
+    u32b.append(7)
+    u32b.append_null()
+    u32b.append(9)
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("a", .Int64, false),
+        arrow.Field.new("b", .Int32, true),
+        arrow.Field.new("c", .Float64, true),
+        arrow.Field.new("d", .Float32, false),
+        arrow.Field.new("e", .Boolean, true),
+        arrow.Field.new("f", .Utf8, true),
+        arrow.Field.new("g", .Binary, false),
+        arrow.Field.new("h", .UInt32, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [i64b.finish(), i32b.finish(), f64b.finish(), f32b.finish(), boolb.finish(), strb.finish(), binb.finish(), u32b.finish()],
+    )?
+    let bytes: Vec<u8> = encode(schema.clone(), [batch])?
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    assert batches.len() == 1
+    let out: arrow.RecordBatch = batches[0]
+    assert out.num_rows() == 3
+    assert out.num_columns() == 8
+    check_i64(out.column(0), [.Some(1), .Some(2), .Some(3)])
+    check_i32(out.column(1), [.Some(1), .None, .Some(-3)])
+    check_f64(out.column(2), [.Some(1.5), .None, .Some(-2.25)])
+    check_f32(out.column(3), [.Some(0.5), .Some(-1.0), .Some(2.0)])
+    check_bool(out.column(4), [.Some(true), .None, .Some(false)])
+    check_bytes(out.column(5), [.Some("a"), .None, .Some("ccc")])
+    check_bytes(out.column(6), [.Some("xy"), .Some(""), .Some("zzz")])
+    check_u32(out.column(7), [.Some(7), .None, .Some(9)])
+}
+
+test "parquet reader keeps row groups" {
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b1.finish()])?
+    let b2 = arrow.Int64Builder.new()
+    b2.append(3)
+    let batch2: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b2.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch1, batch2])?
+    let (_, batches) = decode_file(bytes)?
+    assert batches.len() == 2
+    check_i64(batches[0].column(0), [.Some(1), .Some(2)])
+    check_i64(batches[1].column(0), [.Some(3)])
+}
+
+test "parquet reader rejects non-parquet input" {
+    let junk: [u8] = b"not a parquet file at all"
+    let ok: bool = try { let _ = decode_file(junk)?; true } catch {
+        quiver.Error.InvalidPage => false,
+        _ => ?,
+    }
+    assert !ok
+}
