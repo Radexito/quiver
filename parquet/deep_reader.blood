@@ -44,7 +44,7 @@ priv fn nulls_for(ld: LeafData, ids: IndexSel, starts: [u64], present: u64) -> a
     let sink = BitSink.new()
     let nulls: u64 = 0
     for s in starts {
-        let ok: bool = ld.defs[ids.at(s)].to_u64() >= present
+        let ok: bool = ld.defs.at(ids.at(s)).to_u64() >= present
         sink.push(ok)
         if !ok {
             nulls += 1
@@ -71,7 +71,7 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
             let ok: bool = if node.def_level == 0 {
                 true
             } else {
-                ld.defs[ids.at(pos)].to_u64() >= node.def_level
+                ld.defs.at(ids.at(pos)).to_u64() >= node.def_level
             }
             sink.push(ok)
         }
@@ -214,7 +214,7 @@ priv fn filter_elements(
             next += 1
         }
         let starts_elem: bool = is_start || ld.reps[i].to_u64() == d
-        if starts_elem && ld.defs[i].to_u64() < level + 1 {
+        if starts_elem && ld.defs.at(i).to_u64() < level + 1 {
             break true
         }
     } else {
@@ -232,7 +232,7 @@ priv fn filter_elements(
             next += 1
         }
         let starts_elem: bool = is_start || ld.reps[i].to_u64() == d
-        if !(starts_elem && ld.defs[i].to_u64() < level + 1) {
+        if !(starts_elem && ld.defs.at(i).to_u64() < level + 1) {
             kept.push(i)
         }
     }
@@ -416,7 +416,7 @@ priv fn assemble_node(
                 for si in 0..starts.len() {
                     let from: u64 = starts[si]
                     let to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { ids0.len() }
-                    if ld.defs[ids0.at(from)].to_u64() >= node.def_level + 1 {
+                    if ld.defs.at(ids0.at(from)).to_u64() >= node.def_level + 1 {
                         elems += 1
                     }
                     for pos in from + 1..to {

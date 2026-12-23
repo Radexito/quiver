@@ -4,7 +4,7 @@ namespace quiver.parquet
 fn LeafData.empty() -> LeafData {
     LeafData {
         reps: [],
-        defs: [],
+        defs: DefStore.with_capacity(0, 0),
         values: std.bytes.Bytes.new(),
         offsets: std.bytes.Bytes.new(),
         bool_values: std.bytes.Bytes.new(),
@@ -28,7 +28,7 @@ priv fn decode_entries(
     let max_def_u: u64 = plan.max_def
     let max_rep_u: u64 = plan.max_rep
     let reps: Vec<u32> = Vec.with_capacity(if max_rep_u > 0 { total_values } else { 0 })
-    let stored_defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 && keep_defs { total_values } else { 0 })
+    let stored_defs: DefStore = DefStore.with_capacity(if keep_defs { max_def_u } else { 0 }, total_values)
     level_scratch.clear()
     level_scratch.reserve(total_values)
     let scratch_defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 && !keep_defs { 1024 } else { 0 })

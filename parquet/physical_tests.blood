@@ -72,7 +72,7 @@ test "v1 legacy bit packed definition levels decode" {
     let scratch: Vec<u32> = []
     let ld: LeafData = decode_entries(chunk.view_of(), 3, plan, .Uncompressed, mut scratch)?
     assert ld.defs.len() == 3
-    assert ld.defs[0] == 1 && ld.defs[1] == 0 && ld.defs[2] == 1
+    assert ld.defs.at(0) == 1 && ld.defs.at(1) == 0 && ld.defs.at(2) == 1
     // One value slot per entry: the null row keeps a zero placeholder.
     let want: std.bytes.Bytes = std.bytes.Bytes.new()
     want.push_u64_le(11)
@@ -87,4 +87,18 @@ test "legacy bit packed decoder reads msb first" {
     assert used == 1
     assert out.len() == 4
     assert out[0] == 1 && out[1] == 2 && out[2] == 0 && out[3] == 3
+}
+
+test "definition store keeps narrow and wide levels" {
+    let narrow = DefStore.with_capacity(3, 4)
+    narrow.push(1)
+    narrow.push(3)
+    assert narrow.len() == 2
+    assert narrow.at(1) == 3
+    let wide = DefStore.with_capacity(300, 4)
+    wide.push(257)
+    wide.push(300)
+    assert wide.len() == 2
+    assert wide.at(0) == 257
+    assert wide.at(1) == 300
 }
