@@ -39,7 +39,7 @@ priv fn slot_starts(ids: IndexSel, reps: [u32], parent_depth: u64) -> Vec<u64> {
 
 /// Null buffer for `slots`, present when a definition level reaches `present`.
 priv fn nulls_for(ld: LeafData, ids: IndexSel, starts: [u64], present: u64) -> arrow.NullBuffer fails { quiver.Error } {
-    if present == 0 {
+    if present == 0 || ld.null_count == 0 {
         return arrow.NullBuffer.none(starts.len())
     }
     let sink = BitSink.new()
@@ -64,22 +64,18 @@ priv fn nulls_for(ld: LeafData, ids: IndexSel, starts: [u64], present: u64) -> a
 /// Build a primitive array from selected entries.
 priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalType, ids: IndexSel) -> arrow.Array fails { quiver.Error } {
     let len: u64 = ids.len()
-    let sink = BitSink.new()
-    let nulls: u64 = 0
-    for pos in 0..ids.len() {
-        let ok: bool = if node.def_level == 0 {
-            true
-        } else {
-            ld.defs[ids.at(pos)].to_u64() >= node.def_level
-        }
-        sink.push(ok)
-        if !ok {
-            nulls += 1
-        }
-    }
-    let nb: arrow.NullBuffer = if nulls == 0 {
+    let nb: arrow.NullBuffer = if ld.null_count == 0 {
         arrow.NullBuffer.none(len)
     } else {
+        let sink = BitSink.with_capacity((len + 7) / 8)
+        for pos in 0..ids.len() {
+            let ok: bool = if node.def_level == 0 {
+                true
+            } else {
+                ld.defs[ids.at(pos)].to_u64() >= node.def_level
+            }
+            sink.push(ok)
+        }
         try {
             arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(sink.finish()), 0, len)?
         } catch {
