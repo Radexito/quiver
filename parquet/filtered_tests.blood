@@ -79,3 +79,63 @@ test "filtered read prunes with range predicates" {
     let (_, none) = decode_file_filtered(bytes, filters)?
     assert none.len() == 0
 }
+
+test "filtered rows read keeps exactly the matching rows" {
+    let b0 = arrow.Int64Builder.new()
+    b0.append(1)
+    b0.append(100)
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    let b2 = arrow.Int64Builder.new()
+    b2.append(50)
+    b2.append(100)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b0.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b1.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [b2.finish()])?)
+    let bytes: Vec<u8> = encode_with(schema, batches, Options { bloom_filter: true })?
+
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 50 } })
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    assert rows.len() == 1
+    assert rows[0].num_rows() == 1
+    match rows[0].column(0) {
+        .Primitive(p) => assert p.i64_at(0) == 50,
+        _ => assert false,
+    }
+
+    filters.clear()
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 100 } })
+    // One batch per kept row group, each holding only its matching rows.
+    let (_, rows100) = decode_file_filtered_rows(bytes, filters)?
+    assert rows100.len() == 2
+    assert rows100[0].num_rows() == 1 && rows100[1].num_rows() == 1
+}
+
+test "filtered rows read matches string predicates" {
+    let s0 = arrow.StringBuilder.new()
+    s0.append("apple")?
+    s0.append("banana")?
+    let s1 = arrow.StringBuilder.new()
+    s1.append("cherry")?
+    s1.append("apple")?
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("s", .Utf8, false)])
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [s0.finish()])?)
+    batches.push(move arrow.RecordBatch.new(schema.clone(), [s1.finish()])?)
+    let bytes: Vec<u8> = encode(schema, batches)?
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Bytes { v: std.bytes.of_str("apple") } })
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    assert rows.len() == 2
+    for i in 0..rows.len() {
+        assert rows[i].num_rows() == 1
+        match rows[i].column(0) {
+            .Binary(a) => assert a.get_str(0)? == .Some("apple"),
+            _ => assert false,
+        }
+    }
+}

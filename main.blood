@@ -235,7 +235,7 @@ pub fn filter_file(
         }
         let filters: Vec<parquet.Filter> = []
         filters.push(parquet.Filter { column: column, op: op, value: value })
-        let (schema, batches) = parquet.decode_file_filtered(data, filters)?
+        let (schema, batches) = parquet.decode_file_filtered_rows(data, filters)?
         let out: Vec<u8> = parquet.encode(schema, batches)?
         std.sys.Fs.write(out_path, out)?
         0

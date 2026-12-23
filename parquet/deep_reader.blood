@@ -662,3 +662,160 @@ pub fn decode_file_filtered(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, 
     }
     (schema, move batches)
 }
+
+/// Apply one predicate to a row mask; unsupported types leave it untouched.
+priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
+    match arr {
+        .Primitive(p) => match p.data_type() {
+            .Int32 | .Date32 | .Time32 { .. } => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Int { v } {
+                    mask[i] = mask[i] && match_int(f.op, p.i32_at(i).to_i64(), v)
+                }
+            },
+            .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Int { v } {
+                    mask[i] = mask[i] && match_int(f.op, p.i64_at(i), v)
+                }
+            },
+            .UInt32 => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Int { v } {
+                    mask[i] = mask[i] && match_uint(f.op, p.u32_at(i).to_u64(), v)
+                }
+            },
+            .UInt64 => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Int { v } {
+                    mask[i] = mask[i] && match_uint(f.op, p.u64_at(i), v)
+                }
+            },
+            .Float32 => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Float { v } {
+                    mask[i] = mask[i] && match_f64(f.op, p.f32_at(i).to_f64(), v)
+                }
+            },
+            .Float64 => for i in 0..p.len() {
+                if !p.is_valid(i) {
+                    mask[i] = false
+                } else if f.value is .Float { v } {
+                    mask[i] = mask[i] && match_f64(f.op, p.f64_at(i), v)
+                }
+            },
+            _ => {},
+        },
+        .Binary(a) => for i in 0..a.len() {
+            if !a.is_valid(i) {
+                mask[i] = false
+            } else if f.value is .Bytes { v } {
+                mask[i] = mask[i] && match_bytes(f.op, a.bytes_at(i), v)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn match_int(op: parquet.CmpOp, a: i64, v: i64) -> bool {
+    match op {
+        .Eq => a == v,
+        .Ne => a != v,
+        .Lt => a < v,
+        .Le => a <= v,
+        .Gt => a > v,
+        .Ge => a >= v,
+    }
+}
+
+priv fn match_uint(op: parquet.CmpOp, a: u64, v: i64) -> bool {
+    let c: i32 = if v < 0 {
+        1
+    } else if a < v.to_u64() {
+        -1
+    } else if a > v.to_u64() {
+        1
+    } else {
+        0
+    }
+    match op {
+        .Eq => c == 0,
+        .Ne => c != 0,
+        .Lt => c < 0,
+        .Le => c <= 0,
+        .Gt => c > 0,
+        .Ge => c >= 0,
+    }
+}
+
+priv fn match_f64(op: parquet.CmpOp, a: f64, v: f64) -> bool {
+    match op {
+        .Eq => a == v,
+        .Ne => a != v,
+        .Lt => a < v,
+        .Le => a <= v,
+        .Gt => a > v,
+        .Ge => a >= v,
+    }
+}
+
+priv fn match_bytes(op: parquet.CmpOp, a: [u8], v: [u8]) -> bool {
+    let c: i32 = cmp_bytes(a, v)
+    match op {
+        .Eq => c == 0,
+        .Ne => c != 0,
+        .Lt => c < 0,
+        .Le => c <= 0,
+        .Gt => c > 0,
+        .Ge => c >= 0,
+    }
+}
+
+/// Keep only the rows of one batch that match every filter.
+priv fn filter_batch_rows(batch: arrow.RecordBatch, filters: Vec<Filter>) -> arrow.RecordBatch fails { quiver.Error } {
+    let mask: Vec<bool> = []
+    for _ in 0..batch.num_rows() {
+        mask.push(true)
+    }
+    for f in filters {
+        if f.column < batch.num_columns() {
+            apply_filter(batch.column(f.column), f, mut mask)
+        }
+    }
+    let builder = arrow.BooleanBuilder.with_capacity(mask.len())
+    for m in mask {
+        builder.append(m)
+    }
+    let mask_arr: arrow.Array = builder.finish()
+    let mask_bool: arrow.BooleanArray = match mask_arr {
+        .Boolean(a) => a,
+        _ => fail .InvalidPage,
+    }
+    let mask_view = mask_bool.view()
+    try {
+        arrow.filter_batch(batch, mask_view)?
+    } catch {
+        _ => fail .InvalidPage,
+    }
+}
+
+/// Read a Parquet file and keep exactly the rows matching every filter.
+///
+/// Row groups are pruned first with statistics, page indexes and bloom
+/// filters, then the decoded rows are filtered.
+pub fn decode_file_filtered_rows(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
+    let (schema, groups) = decode_file_filtered(file, filters)?
+    let out: Vec<arrow.RecordBatch> = Vec.with_capacity(groups.len())
+    for g in groups {
+        let kept: arrow.RecordBatch = filter_batch_rows(g, filters)?
+        if kept.num_rows() > 0 {
+            out.push(move kept)
+        }
+    }
+    (schema, move out)
+}

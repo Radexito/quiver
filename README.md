@@ -71,8 +71,9 @@ blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 
 `convert` reads any flat or nested Parquet file and writes it back,
 `ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
-row groups that can match one column predicate (0-based column index, op one of
-`eq ne lt le gt ge`).
+rows matching one column predicate (0-based column index, op one of
+`eq ne lt le gt ge`). Row groups are pruned first with statistics, page indexes
+and bloom filters, then the decoded rows are filtered exactly.
 
 ## Layout
 
