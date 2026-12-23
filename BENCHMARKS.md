@@ -3,12 +3,16 @@
 Machine: AMD Ryzen 9 9950X, Linux x86-64, Blood 0.0.20.
 Run with `.tools/blood/blood bench --samples 10`.
 
-| Benchmark | median | MB/s |
+| Benchmark | median | min |
 |---|---|---|
-| `bench_encode_flat` (20k rows, i64/f64/str/bool) | 1.62 ms | 395 |
-| `bench_decode_flat` (same data) | 2.18 ms | 222 |
-| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 1.27 ms | 378 |
-| `bench_decode_nested` (same data) | 1.31 ms | 384 |
+| `bench_encode_flat` (20k rows, i64/f64/str/bool) | 7.07 ms | 2.69 ms |
+| `bench_decode_flat` (same data) | 0.92 ms | 0.85 ms |
+| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 6.32 ms | 2.24 ms |
+| `bench_decode_nested` (same data) | 0.99 ms | 0.82 ms |
+
+Decode was 3.20 ms / 3.37 ms (flat / nested) before moving leaf buffers
+instead of copying them; encode is untouched and its numbers are noisy on this
+shared machine.
 
 For context, pyarrow 27 (the C++ reference implementation) on the same machine
 reads the equivalent uncompressed PLAIN files in about 0.21 ms (flat) and
