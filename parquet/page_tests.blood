@@ -1,0 +1,61 @@
+namespace quiver.parquet
+
+test "parquet writer emits V2 pages that decode like V1" {
+    let b = arrow.Int64Builder.new()
+    b.append(1)
+    b.append_null()
+    b.append(-3)
+    let sb = arrow.StringBuilder.new()
+    sb.append("x")?
+    sb.append("yy")?
+    sb.append_null()
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("n", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish(), sb.finish()])?
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    let v1: Vec<u8> = encode_with(schema, batches, Options.default())?
+    let v2: Vec<u8> = encode_with(schema, batches, Options { page_version: .V2 })?
+    assert !std.bytes.eq(v1, v2)
+
+    // The V2 file really holds DATA_PAGE_V2 headers.
+    let meta: FileMetadata = read_file_metadata(v2)?
+    let cm: ColumnMeta = meta.row_groups[0].columns[0]
+    let start: u64 = cm.data_page_offset.to_u64()
+    let chunk: [u8] = v2[start..start + cm.total_compressed_size.to_u64()]
+    let (ph, _) = parse_page_header(chunk, 0)?
+    assert ph.page_type == 3
+    assert ph.is_v2
+    assert ph.def_levels_byte_length > 0
+    assert ph.rep_levels_byte_length == 0
+
+    let (s1, b1) = decode_file(v1)?
+    let (s2, b2) = decode_file(v2)?
+    assert s1 == schema && s2 == schema
+    check_i64(b1[0].column(0), [.Some(1), .None, .Some(-3)])
+    check_i64(b2[0].column(0), [.Some(1), .None, .Some(-3)])
+    check_bytes(b2[0].column(1), [.Some("x"), .Some("yy"), .None])
+}
+
+test "V2 pages carry nested repetition levels" {
+    provide { std.sys.Host } {
+        let original: Vec<u8> = std.sys.Fs.read("testdata/nested.parquet")?
+        let (schema, batches) = decode_file(original)?
+        let v2: Vec<u8> = encode_with(schema, batches, Options { page_version: .V2 })?
+        let meta: FileMetadata = read_file_metadata(v2)?
+        let cm: ColumnMeta = meta.row_groups[0].columns[3]
+        let start: u64 = cm.data_page_offset.to_u64()
+        let chunk: [u8] = v2[start..start + cm.total_compressed_size.to_u64()]
+        let (ph, _) = parse_page_header(chunk, 0)?
+        assert ph.page_type == 3
+        assert ph.rep_levels_byte_length > 0
+        let (out_schema, out_batches) = decode_file(v2)?
+        assert out_schema == schema
+        // A V2 file decodes to the same data a V1 encode produces.
+        let round_v1: Vec<u8> = encode(out_schema, out_batches)?
+        let (_, again) = decode_file(round_v1)?
+        assert again.len() == batches.len()
+    }
+}

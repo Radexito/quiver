@@ -9,11 +9,19 @@ pub enum Compression {
     Zstd
 }
 
+/// Data page layout the writer emits.
+@derive(Copy, Eq, Show)
+pub enum PageVersion {
+    V1
+    V2
+}
+
 /// Writer settings.
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub compression: Compression = .Uncompressed
     pub int96_timestamps: bool = false
+    pub page_version: PageVersion = .V1
 }
 
 /// Nanoseconds in one Julian day.
@@ -420,7 +428,7 @@ priv fn encode_row_group(
     for lw in move leaves {
         let entries: u64 = lw.entries
         let stats: EncodedStats = compute_stats(lw, specs[c])
-        let pages: EncodedPages = encode_pages(move lw, specs[c])
+        let pages: EncodedPages = encode_pages(move lw, specs[c], options.page_version == .V2)
         let chunk_start: u64 = out.len()
         let dict_offset: Option<u64> = if pages.dict_len > 0 {
             let dict_comp: Vec<u8> = compress_page(pages.dict_body.view_of(), options.compression)?
@@ -437,17 +445,38 @@ priv fn encode_row_group(
             .None
         }
         let data_offset: u64 = out.len()
-        let data_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
         let enc: parquet.Encoding = if dict_offset is .Some(_) { .RleDictionary } else { .Plain }
-        let dh: std.bytes.Bytes = encode_data_page_header(
-            entries.to_i32(),
-            pages.data_body.len().to_i32(),
-            data_comp.len().to_i32(),
-            enc,
-        )
-        out.push_bytes(dh.view_of())
-        out.push_bytes(data_comp)
-        total_uncompressed += dh.len().to_i64() + pages.data_body.len().to_i64()
+        if options.page_version == .V2 {
+            let values_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
+            let uncomp_len: u64 = pages.levels.len() + pages.data_body.len()
+            let comp_len: u64 = pages.levels.len() + values_comp.len()
+            let dh: std.bytes.Bytes = encode_data_page_v2_header(
+                entries.to_i32(),
+                pages.num_nulls.to_i32(),
+                batch.num_rows().to_i32(),
+                enc,
+                pages.def_len.to_i32(),
+                pages.rep_len.to_i32(),
+                options.compression != .Uncompressed,
+                uncomp_len.to_i32(),
+                comp_len.to_i32(),
+            )
+            out.push_bytes(dh.view_of())
+            out.push_bytes(pages.levels.view_of())
+            out.push_bytes(values_comp)
+            total_uncompressed += dh.len().to_i64() + uncomp_len.to_i64()
+        } else {
+            let data_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
+            let dh: std.bytes.Bytes = encode_data_page_header(
+                entries.to_i32(),
+                pages.data_body.len().to_i32(),
+                data_comp.len().to_i32(),
+                enc,
+            )
+            out.push_bytes(dh.view_of())
+            out.push_bytes(data_comp)
+            total_uncompressed += dh.len().to_i64() + pages.data_body.len().to_i64()
+        }
         let chunk_len: u64 = out.len() - chunk_start
         chunks.push(move encode_column_chunk(
             specs[c],
@@ -715,23 +744,49 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
 
 /// One leaf's encoded page bodies.
 struct EncodedPages {
+    levels: std.bytes.Bytes
+    rep_len: u64
+    def_len: u64
     data_body: std.bytes.Bytes
     dict_body: std.bytes.Bytes
     dict_len: u64
+    num_nulls: u64
 }
 
 /// The page bodies: levels, then PLAIN values or dictionary codes.
-priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec) -> EncodedPages {
+///
+/// V1 keeps levels and values together (levels length-prefixed). V2 splits
+/// them: levels are never compressed, values are compressed by the caller.
+priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPages {
+    let levels: std.bytes.Bytes = std.bytes.Bytes.new()
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rep_len: u64 = 0
     if spec.max_rep > 0 {
         let enc: std.bytes.Bytes = encode_levels(lw.reps.view_of(), bit_width(spec.max_rep))
-        body.push_u32_le(enc.len().to_u32())
-        body.push_bytes(enc.view_of())
+        if v2 {
+            levels.push_bytes(enc.view_of())
+            rep_len = enc.len()
+        } else {
+            body.push_u32_le(enc.len().to_u32())
+            body.push_bytes(enc.view_of())
+        }
     }
+    let def_len: u64 = 0
     if spec.max_def > 0 {
         let enc: std.bytes.Bytes = encode_levels(lw.defs.view_of(), bit_width(spec.max_def))
-        body.push_u32_le(enc.len().to_u32())
-        body.push_bytes(enc.view_of())
+        if v2 {
+            levels.push_bytes(enc.view_of())
+            def_len = enc.len()
+        } else {
+            body.push_u32_le(enc.len().to_u32())
+            body.push_bytes(enc.view_of())
+        }
+    }
+    let num_nulls: u64 = 0
+    for d in lw.defs {
+        if d.to_u64() < spec.max_def {
+            num_nulls += 1
+        }
     }
     let dict_len: u64 = lw.dict_len
     if spec.is_dict && dict_len > 0 {
@@ -739,14 +794,30 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec) -> EncodedPages {
         let enc: std.bytes.Bytes = encode_levels(lw.codes.view_of(), width)
         body.push_byte(width.to_u8())
         body.push_bytes(enc.view_of())
-        EncodedPages { data_body: move body, dict_body: move lw.dict_values, dict_len: dict_len }
+        EncodedPages {
+            levels: move levels,
+            rep_len: rep_len,
+            def_len: def_len,
+            data_body: move body,
+            dict_body: move lw.dict_values,
+            dict_len: dict_len,
+            num_nulls: num_nulls,
+        }
     } else {
         if spec.phys_type == .Boolean {
             body.push_bytes(lw.bool_bits.finish().view_of())
         } else {
             body.push_bytes(lw.values.view_of())
         }
-        EncodedPages { data_body: move body, dict_body: std.bytes.Bytes.new(), dict_len: 0 }
+        EncodedPages {
+            levels: move levels,
+            rep_len: rep_len,
+            def_len: def_len,
+            data_body: move body,
+            dict_body: std.bytes.Bytes.new(),
+            dict_len: 0,
+            num_nulls: num_nulls,
+        }
     }
 }
 
@@ -1010,6 +1081,36 @@ priv fn encode_data_page_header(
     ph.i32_field(2, uncompressed_len)
     ph.i32_field(3, compressed_len)
     ph.struct_field(5, dph.into_bytes())
+    ph.stop()
+    ph.into_bytes()
+}
+
+/// Thrift `PageHeader` for one V2 data page.
+priv fn encode_data_page_v2_header(
+    num_values: i32,
+    num_nulls: i32,
+    num_rows: i32,
+    enc: parquet.Encoding,
+    def_len: i32,
+    rep_len: i32,
+    is_compressed: bool,
+    uncompressed_len: i32,
+    compressed_len: i32,
+) -> std.bytes.Bytes {
+    let dph = CompactWriter.new()
+    dph.i32_field(1, num_values)
+    dph.i32_field(2, num_nulls)
+    dph.i32_field(3, num_rows)
+    dph.i32_field(4, encoding_code(enc))
+    dph.i32_field(5, def_len)
+    dph.i32_field(6, rep_len)
+    dph.bool_field(7, is_compressed)
+    dph.stop()
+    let ph = CompactWriter.new()
+    ph.i32_field(1, 3)
+    ph.i32_field(2, uncompressed_len)
+    ph.i32_field(3, compressed_len)
+    ph.struct_field(8, dph.into_bytes())
     ph.stop()
     ph.into_bytes()
 }

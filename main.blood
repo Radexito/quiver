@@ -1,7 +1,7 @@
 namespace quiver
 
 /// Write the demo table to `path`.
-pub fn write_demo(path: str, compression: parquet.Compression) -> u8 needs { std.sys.Fs } {
+pub fn write_demo(path: str, options: parquet.Options) -> u8 needs { std.sys.Fs } {
     try {
         let schema: arrow.Schema = arrow.Schema.new([
             arrow.Field.new("id", .Int64, false),
@@ -63,7 +63,7 @@ pub fn write_demo(path: str, compression: parquet.Compression) -> u8 needs { std
             [ids2.finish(), scores2.finish(), names2.finish(), active2.finish(), ratio2.finish(), counts2.finish()],
         )?
 
-        let bytes: Vec<u8> = parquet.encode_with(schema, [batch1, batch2], parquet.Options { compression })?
+        let bytes: Vec<u8> = parquet.encode_with(schema, [batch1, batch2], options)?
         std.sys.Fs.write(path, bytes)?
         0
     } catch {
@@ -73,14 +73,13 @@ pub fn write_demo(path: str, compression: parquet.Compression) -> u8 needs { std
 }
 
 /// Read a Parquet file and write it back, exercising the reader and the writer.
-pub fn convert(in_path: str, out_path: str, int96: bool) -> u8 needs { std.sys.Fs } {
+pub fn convert(in_path: str, out_path: str, int96: bool, v2: bool) -> u8 needs { std.sys.Fs } {
     try {
         let data: Vec<u8> = std.sys.Fs.read(in_path)?
         let (schema, batches) = parquet.decode_file(data)?
-        let options: parquet.Options = if int96 {
-            parquet.Options { int96_timestamps: true }
-        } else {
-            parquet.Options.default()
+        let options: parquet.Options = parquet.Options {
+            int96_timestamps: int96,
+            page_version: if v2 { .V2 } else { .V1 },
         }
         let out: Vec<u8> = parquet.encode_with(schema, batches, options)?
         std.sys.Fs.write(out_path, out)?
@@ -151,9 +150,23 @@ pub fn main() -> u8 {
             } else {
                 .Uncompressed
             }
-            write_demo(args[1], compression)
+            let page_version: parquet.PageVersion = if args.len() >= 4 && args[3] == "v2" {
+                .V2
+            } else {
+                .V1
+            }
+            write_demo(args[1], parquet.Options { compression: compression, page_version: page_version })
         } else if args.len() >= 3 && args[0] == "convert" {
-            convert(args[1], args[2], args.len() >= 4 && args[3] == "int96")
+            let int96: bool = false
+            let v2: bool = false
+            for i in 3..args.len() {
+                if args[i] == "int96" {
+                    int96 = true
+                } else if args[i] == "v2" {
+                    v2 = true
+                }
+            }
+            convert(args[1], args[2], int96, v2)
         } else if args.len() >= 3 && args[0] == "ipc2parquet" {
             ipc_to_parquet(args[1], args[2])
         } else if args.len() >= 2 && args[0] == "inspect" {

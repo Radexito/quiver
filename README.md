@@ -13,7 +13,9 @@ writes whole columns.
 - `quiver.Table`: an Arrow schema plus record batches, with row/column counts.
 - `quiver.parquet.encode` / `encode_table`: Arrow to Parquet.
   - One row group per record batch.
-  - PLAIN values, V1 data pages, optional Snappy, Gzip or Zstd compression.
+  - PLAIN or dictionary values, V1 or V2 data pages
+    (`Options { page_version: .V2 }`), optional Snappy, Gzip or Zstd
+    compression.
   - Boolean, signed/unsigned integers, float32/float64, UTF-8 and binary
     strings, fixed-size binary, date32/date64, time, timestamp and duration.
   - Timestamps can be written as INT96 with
@@ -94,4 +96,8 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- The writer emits PLAIN and dictionary values in V1 pages only.
+- Dictionary-encoded Arrow columns read back as their value type: Parquet has
+  no Arrow dictionary logical type.
+- Nested columns cover List and Struct; there is no Map or Union in Arrow's
+  package.
+- Parquet page indexes and bloom filters are not read or written.
