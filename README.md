@@ -15,7 +15,9 @@ writes whole columns.
   - One row group per record batch.
   - PLAIN values, V1 data pages, optional Snappy, Gzip or Zstd compression.
   - Boolean, signed/unsigned integers, float32/float64, UTF-8 and binary
-    strings, date32/date64, time, timestamp and duration.
+    strings, fixed-size binary, date32/date64, time, timestamp and duration.
+  - Timestamps can be written as INT96 with
+    `Options { int96_timestamps: true }`.
   - Nested `List` and `Struct` columns, with full repetition/definition
     levels (Dremel shredding).
   - Arrow `Dictionary` columns become Parquet dictionary pages with
@@ -27,7 +29,8 @@ writes whole columns.
   - Quiver's own footer parser (`read_file_metadata`).
   - Handles V1 and V2 data pages, PLAIN, dictionary, DELTA_BINARY_PACKED,
     DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT
-    encodings, and RLE-encoded booleans.
+    encodings, RLE-encoded booleans, and RLE or legacy BIT_PACKED levels.
+  - Reads INT96 timestamps and FIXED_LEN_BYTE_ARRAY values.
   - Decodes Snappy, Gzip and Zstd compressed pages.
   - Rebuilds nested arrays from repetition/definition levels.
   - A decode followed by an encode reproduces Quiver-written files byte for
@@ -88,4 +91,3 @@ are pinned in `package.lock`.
 ## Known limits
 
 - The writer emits PLAIN and dictionary values in V1 pages only.
-- Parquet level encodings other than RLE/bit-packed are not decoded.

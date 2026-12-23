@@ -3,6 +3,7 @@ namespace quiver.parquet
 /// One Parquet `SchemaElement`, as stored in the footer.
 pub struct SchemaElementMeta {
     pub phys_type: Option<parquet.PhysicalType>
+    pub type_length: Option<i32>
     pub repetition: Option<parquet.RepetitionType>
     pub name: str
     pub num_children: Option<i32>
@@ -79,6 +80,7 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
         fail .InvalidThrift
     }
     let phys_type: Option<parquet.PhysicalType> = .None
+    let type_length: Option<i32> = .None
     let repetition: Option<parquet.RepetitionType> = .None
     let name: str = ""
     let has_name: bool = false
@@ -93,6 +95,7 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
             }
             return SchemaElementMeta {
                 phys_type: phys_type,
+                type_length: type_length,
                 repetition: repetition,
                 name: move name,
                 num_children: num_children,
@@ -101,6 +104,8 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
             phys_type = .Some(physical_from(read_i32(data, mut r)?)?)
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            type_length = .Some(read_i32(data, mut r)?)
         } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
             repetition = .Some(repetition_from(read_i32(data, mut r)?)?)
         } else if fh.field_id == 4 && fh.wire_type == CT_BINARY {

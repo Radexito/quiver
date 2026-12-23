@@ -259,6 +259,20 @@ priv fn decode_rle_hybrid(
     }
 }
 
+/// Value width in bytes for a physical type (0 for byte arrays).
+pub fn value_width(pt: parquet.PhysicalType, type_length: u64) -> u64 {
+    match pt {
+        .Boolean => 1,
+        .Int32 => 4,
+        .Int64 => 8,
+        .Int96 => 12,
+        .Float => 4,
+        .Double => 8,
+        .ByteArray => 0,
+        .FixedLenByteArray => type_length,
+    }
+}
+
 /// Load a PLAIN dictionary page into `dict_values` (plus offsets for byte arrays).
 priv fn load_dictionary(
     pt: parquet.PhysicalType,
@@ -266,6 +280,7 @@ priv fn load_dictionary(
     entries: u64,
     mut dict_values: std.bytes.Bytes,
     mut dict_offsets: Vec<u32>,
+    width: u64,
 ) fails { quiver.Error } {
     dict_values.clear()
     dict_offsets.clear()
@@ -287,10 +302,9 @@ priv fn load_dictionary(
         }
         return
     }
-    if pt == .Boolean {
+    if pt == .Boolean || width == 0 {
         fail .UnsupportedEncoding
     }
-    let width: u64 = if pt == .Int64 || pt == .Double { 8 } else { 4 }
     let span: u64 = entries * width
     if span > raw.len() {
         fail .Truncated
@@ -310,6 +324,7 @@ priv fn append_dict_values(
     nvals: u64,
     mut values: std.bytes.Bytes,
     mut offsets: std.bytes.Bytes,
+    width: u64,
 ) fails { quiver.Error } {
     let vi: u64 = 0
     for i in 0..nvals {
@@ -329,15 +344,18 @@ priv fn append_dict_values(
                 values.push_bytes(dict_values[start..end])
                 offsets.push_u32_le(values.len().to_u32())
             } else {
-                let width: u64 = if pt == .Int64 || pt == .Double { 8 } else { 4 }
                 values.push_bytes(dict_values[code * width..code * width + width])
             }
         } else if pt == .ByteArray {
             offsets.push_u32_le(values.len().to_u32())
-        } else if pt == .Int64 || pt == .Double {
+        } else if width == 8 {
             values.push_u64_le(0)
-        } else {
+        } else if width == 4 {
             values.push_u32_le(0)
+        } else {
+            for _ in 0..width {
+                values.push_byte(0)
+            }
         }
     }
 }
@@ -389,4 +407,40 @@ priv fn decompress_page(
         return out
     }
     fail .UnsupportedCodec
+}
+
+/// Decode the legacy MSB-first BIT_PACKED level encoding; returns bytes used.
+pub fn decode_legacy_bitpacked(
+    src: [u8],
+    width: u64,
+    count: u64,
+    mut out: Vec<u32>,
+) -> u64 fails { quiver.Error } {
+    out.clear()
+    if width == 0 {
+        for _ in 0..count {
+            out.push(0)
+        }
+        return 0
+    }
+    if width > 32 {
+        fail .InvalidThrift
+    }
+    let total_bits: u64 = count * width
+    let needed: u64 = (total_bits + 7) / 8
+    if needed > src.len() {
+        fail .Truncated
+    }
+    let bit_pos: u64 = 0
+    for _ in 0..count {
+        let v: u64 = 0
+        for _ in 0..width {
+            let byte: u8 = src[bit_pos / 8]
+            let bit: u64 = (byte.to_u64() >> (7 - bit_pos % 8)) & 1
+            v = (v << 1) | bit
+            bit_pos += 1
+        }
+        out.push(v.to_u32())
+    }
+    needed
 }

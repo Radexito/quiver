@@ -37,7 +37,7 @@ priv fn decode_entries(
         let nvals: u64 = ph.num_values.to_u64()
         if ph.page_type == 2 {
             let raw: Vec<u8> = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
-            load_dictionary(pt, raw.view_of(), nvals, mut dict_values, mut dict_offsets)?
+            load_dictionary(pt, raw.view_of(), nvals, mut dict_values, mut dict_offsets, value_width(pt, plan.type_length))?
             dict_len = nvals
             has_dict = true
             continue
@@ -81,27 +81,37 @@ priv fn decode_entries(
             let page: [u8] = raw.view_of()
             let voff: u64 = 0
             if max_rep_u > 0 {
-                if page.len() < 4 {
-                    fail .Truncated
+                if ph.rep_level_encoding == 4 {
+                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_rep_u), nvals, mut reps)?
+                    voff += used
+                } else {
+                    if page.len() < 4 {
+                        fail .Truncated
+                    }
+                    let rlen: u64 = std.bytes.load_u32_le(page, 0).to_u64()
+                    if rlen > page.len() - 4 {
+                        fail .Truncated
+                    }
+                    decode_rle_hybrid(page[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
+                    voff = 4 + rlen
                 }
-                let rlen: u64 = std.bytes.load_u32_le(page, 0).to_u64()
-                if rlen > page.len() - 4 {
-                    fail .Truncated
-                }
-                decode_rle_hybrid(page[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
-                voff = 4 + rlen
             }
             if max_def_u > 0 {
-                if voff > page.len() || page.len() - voff < 4 {
-                    fail .Truncated
+                if ph.def_level_encoding == 4 {
+                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_def_u), nvals, mut defs)?
+                    voff += used
+                } else {
+                    if voff > page.len() || page.len() - voff < 4 {
+                        fail .Truncated
+                    }
+                    let dlen: u64 = std.bytes.load_u32_le(page, voff).to_u64()
+                    voff += 4
+                    if dlen > page.len() - voff {
+                        fail .Truncated
+                    }
+                    decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut defs)?
+                    voff += dlen
                 }
-                let dlen: u64 = std.bytes.load_u32_le(page, voff).to_u64()
-                voff += 4
-                if dlen > page.len() - voff {
-                    fail .Truncated
-                }
-                decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut defs)?
-                voff += dlen
             }
             std.slice.to_vec(page[voff..])
         }
@@ -154,6 +164,7 @@ priv fn decode_entries(
                 nvals,
                 mut values,
                 mut offsets,
+                value_width(pt, plan.type_length),
             )?
         } else if ph.encoding == 5 && (pt == .Int32 || pt == .Int64) {
             let deltas: Vec<i64> = []
@@ -281,6 +292,41 @@ priv fn decode_entries(
                     vpos += slen
                 }
                 offsets.push_u32_le(values.len().to_u32())
+            }
+        } else if pt == .Int96 {
+            let vpos: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > page.len() || page.len() - vpos < 12 {
+                        fail .Truncated
+                    }
+                    values.push_bytes(page[vpos..vpos + 12])
+                    vpos += 12
+                } else {
+                    values.push_u64_le(0)
+                    values.push_u32_le(0)
+                }
+            }
+        } else if pt == .FixedLenByteArray {
+            let width: u64 = plan.type_length
+            if width == 0 {
+                fail .UnsupportedSchema
+            }
+            let vpos: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if vpos > page.len() || page.len() - vpos < width {
+                        fail .Truncated
+                    }
+                    values.push_bytes(page[vpos..vpos + width])
+                    vpos += width
+                } else {
+                    for _ in 0..width {
+                        values.push_byte(0)
+                    }
+                }
             }
         } else {
             fail .UnsupportedType

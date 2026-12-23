@@ -13,7 +13,11 @@ pub enum Compression {
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub compression: Compression = .Uncompressed
+    pub int96_timestamps: bool = false
 }
+
+/// Nanoseconds in one Julian day.
+priv const NANOS_PER_DAY: i64 = 86_400_000_000_000
 
 pub fn Options.default() -> Options {
     Options { compression: .Uncompressed }
@@ -21,7 +25,7 @@ pub fn Options.default() -> Options {
 
 /// The shape of one Arrow field as Parquet sees it.
 enum Shape {
-    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, is_dict: bool }
+    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, is_dict: bool, type_length: i32 }
     Struct { children: Vec<ShapeField> }
     List { item: Box<ShapeField> }
 }
@@ -38,6 +42,7 @@ struct LeafSpec {
     phys_type: parquet.PhysicalType
     converted_type: Option<i32>
     is_dict: bool
+    type_length: i32
     max_def: u64
     max_rep: u64
 }
@@ -150,63 +155,78 @@ pub fn converted_type_of(dt: arrow.DataType) -> Option<i32> {
     }
 }
 
+/// A flat leaf shape with no type length.
+priv fn flat_leaf(pt: parquet.PhysicalType, conv: Option<i32>, is_dict: bool) -> Shape {
+    .Leaf { phys_type: pt, converted_type: conv, is_dict: is_dict, type_length: 0 }
+}
+
 /// A flat leaf shape for a primitive Arrow type.
-priv fn leaf_shape(move dt: arrow.DataType, is_dict: bool) -> Shape fails { quiver.Error } {
+priv fn leaf_shape(move dt: arrow.DataType, is_dict: bool, options: Options) -> Shape fails { quiver.Error } {
     let conv: Option<i32> = converted_type_of(dt)
     match dt {
-        .Boolean => .Leaf { phys_type: .Boolean, converted_type: conv, is_dict: is_dict },
-        .Int8 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .Int16 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .Int32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .UInt8 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .UInt16 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .UInt32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .Int64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .UInt64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .Date32 => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .Date64 => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .Time32 { .. } => .Leaf { phys_type: .Int32, converted_type: conv, is_dict: is_dict },
-        .Time64 { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .Timestamp { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .Duration { .. } => .Leaf { phys_type: .Int64, converted_type: conv, is_dict: is_dict },
-        .Float32 => .Leaf { phys_type: .Float, converted_type: conv, is_dict: is_dict },
-        .Float64 => .Leaf { phys_type: .Double, converted_type: conv, is_dict: is_dict },
-        .Utf8 => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
-        .LargeUtf8 => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
-        .Binary => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
-        .LargeBinary => .Leaf { phys_type: .ByteArray, converted_type: conv, is_dict: is_dict },
+        .Boolean => flat_leaf(.Boolean, conv, is_dict),
+        .Int8 => flat_leaf(.Int32, conv, is_dict),
+        .Int16 => flat_leaf(.Int32, conv, is_dict),
+        .Int32 => flat_leaf(.Int32, conv, is_dict),
+        .UInt8 => flat_leaf(.Int32, conv, is_dict),
+        .UInt16 => flat_leaf(.Int32, conv, is_dict),
+        .UInt32 => flat_leaf(.Int32, conv, is_dict),
+        .Int64 => flat_leaf(.Int64, conv, is_dict),
+        .UInt64 => flat_leaf(.Int64, conv, is_dict),
+        .Date32 => flat_leaf(.Int32, conv, is_dict),
+        .Date64 => flat_leaf(.Int64, conv, is_dict),
+        .Time32 { .. } => flat_leaf(.Int32, conv, is_dict),
+        .Time64 { .. } => flat_leaf(.Int64, conv, is_dict),
+        .Timestamp { .. } => if options.int96_timestamps {
+            flat_leaf(.Int96, .None, is_dict)
+        } else {
+            flat_leaf(.Int64, conv, is_dict)
+        },
+        .Duration { .. } => flat_leaf(.Int64, conv, is_dict),
+        .Float32 => flat_leaf(.Float, conv, is_dict),
+        .Float64 => flat_leaf(.Double, conv, is_dict),
+        .Utf8 => flat_leaf(.ByteArray, conv, is_dict),
+        .LargeUtf8 => flat_leaf(.ByteArray, conv, is_dict),
+        .Binary => flat_leaf(.ByteArray, conv, is_dict),
+        .LargeBinary => flat_leaf(.ByteArray, conv, is_dict),
+        .FixedSizeBinary { byte_width } => .Leaf {
+            phys_type: .FixedLenByteArray,
+            converted_type: .None,
+            is_dict: is_dict,
+            type_length: byte_width,
+        },
         _ => fail .UnsupportedType,
     }
 }
 
 /// Map one Arrow field (consumed) to its Parquet shape.
-priv fn shape_of_field(move f: arrow.Field) -> ShapeField fails { quiver.Error } {
+priv fn shape_of_field(move f: arrow.Field, options: Options) -> ShapeField fails { quiver.Error } {
     let name: str = f.name.clone()
     let nullable: bool = f.nullable
     let shape: Shape = match f.data_type {
         .Struct { fields } => {
             let kids: Vec<ShapeField> = Vec.with_capacity(fields.len())
             for child in move fields {
-                kids.push(move shape_of_field(move child)?)
+                kids.push(move shape_of_field(move child, options)?)
             }
             .Struct { children: move kids }
         },
         .List { item } => {
             let box: Box<arrow.Field> = item
             let inner: arrow.Field = box.take()
-            .List { item: Box.new(move shape_of_field(move inner)?) }
+            .List { item: Box.new(move shape_of_field(move inner, options)?) }
         },
         .LargeList { item } => {
             let box: Box<arrow.Field> = item
             let inner: arrow.Field = box.take()
-            .List { item: Box.new(move shape_of_field(move inner)?) }
+            .List { item: Box.new(move shape_of_field(move inner, options)?) }
         },
         .Dictionary { value_type, .. } => {
             let box: Box<arrow.DataType> = value_type
             let inner: arrow.DataType = box.take()
-            leaf_shape(move inner, true)?
+            leaf_shape(move inner, true, options)?
         },
-        other => leaf_shape(move other, false)?,
+        other => leaf_shape(move other, false, options)?,
     }
     ShapeField { name: name, nullable: nullable, shape: move shape }
 }
@@ -223,7 +243,7 @@ priv fn plan_emit(
     let path: Vec<str> = parent_path.clone()
     path.push(field.name.clone())
     match field.shape {
-        .Leaf { phys_type, converted_type, is_dict } => {
+        .Leaf { phys_type, converted_type, is_dict, type_length } => {
             let leaf_id: u64 = next_leaf
             next_leaf += 1
             leaves.push(LeafSpec {
@@ -231,6 +251,7 @@ priv fn plan_emit(
                 phys_type: phys_type,
                 converted_type: converted_type,
                 is_dict: is_dict,
+                type_length: type_length,
                 max_def: def_base + if field.nullable { 1 } else { 0 },
                 max_rep: rep_base,
             })
@@ -257,11 +278,11 @@ priv fn plan_emit(
 }
 
 /// Build the Parquet shape tree for an Arrow schema.
-priv fn shape_fields(schema: arrow.Schema) -> Vec<ShapeField> fails { quiver.Error } {
+priv fn shape_fields(schema: arrow.Schema, options: Options) -> Vec<ShapeField> fails { quiver.Error } {
     let shapes: Vec<ShapeField> = Vec.with_capacity(schema.num_fields())
     let fields: Vec<arrow.Field> = schema.fields.clone()
     for f in move fields {
-        shapes.push(move shape_of_field(move f)?)
+        shapes.push(move shape_of_field(move f, options)?)
     }
     shapes
 }
@@ -279,7 +300,7 @@ priv fn plan_shapes(move shapes: Vec<ShapeField>) -> (Vec<Emit>, Vec<LeafSpec>) 
 
 /// Test helper: repetition and definition levels for one leaf column.
 priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64) -> (Vec<u32>, Vec<u32>) fails { quiver.Error } {
-    let shapes: Vec<ShapeField> = shape_fields(schema)?
+    let shapes: Vec<ShapeField> = shape_fields(schema, Options.default())?
     let (roots, specs) = plan_shapes(move shapes)
     let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
     for _ in 0..specs.len() {
@@ -308,7 +329,7 @@ pub fn encode_with(
     if schema.num_fields() == 0 {
         fail .EmptySchema
     }
-    let shapes: Vec<ShapeField> = shape_fields(schema)?
+    let shapes: Vec<ShapeField> = shape_fields(schema, options)?
     let schema_shapes: Vec<ShapeField> = shapes.clone()
     let (roots, leaf_specs) = plan_shapes(move shapes)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
@@ -419,11 +440,11 @@ priv fn emit_array(
     mut leaves: Vec<LeafWriter>,
 ) fails { quiver.Error } {
     match arr {
-        .Boolean(_) | .Primitive(_) | .Binary(_) => {
+        .Boolean(_) | .Primitive(_) | .Binary(_) | .FixedSizeBinary(_) => {
             let valid: bool = arr.is_valid(idx)
             let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
             if valid {
-                append_plain_value(arr, idx, mut leaves[leaf_id])?
+                append_plain_value(arr, idx, leaf_physical(node)?, mut leaves[leaf_id])?
             }
         },
         .Dictionary(da) => {
@@ -435,8 +456,9 @@ priv fn emit_array(
                     fail .UnsupportedSchema
                 }
                 let tmp = LeafWriter.new()
+                let pt: parquet.PhysicalType = leaf_physical(node)?
                 for k in 0..arrow.Array.len(vals) {
-                    append_plain_value(vals, k, mut tmp)?
+                    append_plain_value(vals, k, pt, mut tmp)?
                 }
                 leaves[leaf_id].dict_len = arrow.Array.len(vals)
                 leaves[leaf_id].dict_values = move tmp.values
@@ -456,11 +478,23 @@ priv fn emit_array(
     }
 }
 
+/// The physical type of a leaf emission node.
+priv fn leaf_physical(node: Emit) -> parquet.PhysicalType fails { quiver.Error } {
+    match node {
+        .Leaf { phys_type, .. } => phys_type,
+        _ => fail .UnsupportedSchema,
+    }
+}
+
 /// Append one valid value in Parquet PLAIN layout.
-priv fn append_plain_value(arr: arrow.Array, idx: u64, mut w: LeafWriter) fails { quiver.Error } {
+priv fn append_plain_value(arr: arrow.Array, idx: u64, pt: parquet.PhysicalType, mut w: LeafWriter) fails { quiver.Error } {
     match arr {
         .Boolean(a) => w.bool_bits.push(a.value(idx)),
-        .Primitive(a) => push_primitive_value(a, idx, mut w)?,
+        .Primitive(a) => if pt == .Int96 {
+            push_int96(mut w.values, a.i64_at(idx))
+        } else {
+            push_primitive_value(a, idx, mut w)?
+        },
         .Binary(a) => {
             let xs: [u8] = a.bytes_at(idx)
             if xs.len() > 4_294_967_295 {
@@ -469,8 +503,19 @@ priv fn append_plain_value(arr: arrow.Array, idx: u64, mut w: LeafWriter) fails 
             w.values.push_u32_le(xs.len().to_u32())
             w.values.push_bytes(xs)
         },
+        .FixedSizeBinary(a) => w.values.push_bytes(a.bytes_at(idx)),
         _ => fail .UnsupportedType,
     }
+}
+
+/// Write a nanosecond timestamp as a Parquet INT96 (Julian day + nanos of day).
+priv fn push_int96(mut out: std.bytes.Bytes, nanos_since_epoch: i64) {
+    let q: i64 = nanos_since_epoch / NANOS_PER_DAY
+    let r: i64 = nanos_since_epoch % NANOS_PER_DAY
+    let days: i64 = if r < 0 { q - 1 } else { q }
+    let nanos: i64 = if r < 0 { r + NANOS_PER_DAY } else { r }
+    out.push_u64_le(nanos.to_u64())
+    out.push_u32_le((days + 2_440_588).to_i32().to_u32())
 }
 
 /// Push one level entry; returns the leaf id it belongs to.
@@ -699,7 +744,7 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
     let min_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let max_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let has: bool = false
-    let skip: bool = spec.is_dict || spec.phys_type == .Boolean || stats_unsigned(spec.converted_type)
+    let skip: bool = spec.is_dict || spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray || stats_unsigned(spec.converted_type)
     if !skip {
         if spec.phys_type == .Int32 {
             let lo: i32 = 0
@@ -978,9 +1023,12 @@ priv fn encode_column_chunk(
 priv fn encode_schema_fields(move fields: Vec<ShapeField>, mut out: Vec<std.bytes.Bytes>) {
     for f in move fields {
         match f.shape {
-            .Leaf { phys_type, converted_type } => {
+            .Leaf { phys_type, converted_type, type_length, .. } => {
                 let se = CompactWriter.new()
                 se.i32_field(1, physical_code(phys_type))
+                if type_length > 0 {
+                    se.i32_field(2, type_length)
+                }
                 se.i32_field(3, if f.nullable { 1 } else { 0 })
                 se.str_field(4, f.name)
                 match converted_type {

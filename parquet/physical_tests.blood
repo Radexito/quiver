@@ -1,0 +1,89 @@
+namespace quiver.parquet
+
+test "parquet round-trips fixed size binary and int96 timestamps" {
+    let fb_data = std.bytes.Bytes.new()
+    fb_data.push_bytes(b"abcd")
+    fb_data.push_bytes(b"WXYZ")
+    let fb = arrow.FixedSizeBinaryArray.from_parts(
+        4,
+        arrow.Buffer.from_bytes(move fb_data),
+        arrow.NullBuffer.none(2),
+        0,
+        2,
+    )?
+    let ts_data = std.bytes.Bytes.new()
+    ts_data.push_u64_le(1_700_000_000_123_456_789)
+    let neg: i64 = -86_400_000_000_001
+    ts_data.push_u64_le(neg.to_u64())
+    let ts = arrow.PrimitiveArray.from_parts(
+        .Timestamp { unit: .Nanosecond, timezone: .None },
+        arrow.Buffer.from_bytes(move ts_data),
+        arrow.NullBuffer.none(2),
+        0,
+        2,
+    )?
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("ts", .Timestamp { unit: .Nanosecond, timezone: .None }, false),
+        arrow.Field.new("fb", .FixedSizeBinary { byte_width: 4 }, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [arrow.Array.Primitive(ts), arrow.Array.FixedSizeBinary(fb)],
+    )?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { int96_timestamps: true })?
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.i64_at(0) == 1_700_000_000_123_456_789
+            assert p.i64_at(1) == -86_400_000_000_001
+        },
+        _ => assert false,
+    }
+    match batches[0].column(1) {
+        .FixedSizeBinary(a) => {
+            assert std.bytes.eq(a.bytes_at(0), b"abcd")
+            assert std.bytes.eq(a.bytes_at(1), b"WXYZ")
+        },
+        _ => assert false,
+    }
+}
+
+test "v1 legacy bit packed definition levels decode" {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0xa0)
+    body.push_u64_le(11)
+    body.push_u64_le(22)
+    let dph = CompactWriter.new()
+    dph.i32_field(1, 3)
+    dph.i32_field(2, 0)
+    dph.i32_field(3, 4)
+    dph.i32_field(4, 3)
+    dph.stop()
+    let ph = CompactWriter.new()
+    ph.i32_field(1, 0)
+    ph.i32_field(2, body.len().to_i32())
+    ph.i32_field(3, body.len().to_i32())
+    ph.struct_field(5, dph.into_bytes())
+    ph.stop()
+    let chunk: std.bytes.Bytes = ph.into_bytes()
+    chunk.push_bytes(body.view_of())
+    let plan = LeafPlan { max_def: 1, max_rep: 0, phys_type: .Int64, type_length: 0 }
+    let ld: LeafData = decode_entries(chunk.view_of(), 3, plan, .Uncompressed)?
+    assert ld.defs.len() == 3
+    assert ld.defs[0] == 1 && ld.defs[1] == 0 && ld.defs[2] == 1
+    // One value slot per entry: the null row keeps a zero placeholder.
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_u64_le(11)
+    want.push_u64_le(0)
+    want.push_u64_le(22)
+    assert std.bytes.eq(ld.values.view_of(), want.view_of())
+}
+
+test "legacy bit packed decoder reads msb first" {
+    let out: Vec<u32> = []
+    let used: u64 = decode_legacy_bitpacked(b"\x63", 2, 4, mut out)?
+    assert used == 1
+    assert out.len() == 4
+    assert out[0] == 1 && out[1] == 2 && out[2] == 0 && out[3] == 3
+}

@@ -1,10 +1,12 @@
 namespace quiver.parquet
 
 /// One leaf's level bounds and physical type in the schema plan.
+@derive(Copy)
 struct LeafPlan {
     max_def: u64
     max_rep: u64
     phys_type: parquet.PhysicalType
+    type_length: u64
 }
 
 /// Decoded entries of one column chunk.
@@ -38,7 +40,7 @@ struct PlanNode {
 }
 
 /// Arrow data type for a Parquet physical/logical pair.
-priv fn arrow_type_of(pt: parquet.PhysicalType, converted: Option<i32>) -> arrow.DataType fails { quiver.Error } {
+priv fn arrow_type_of(pt: parquet.PhysicalType, converted: Option<i32>, type_length: u64) -> arrow.DataType fails { quiver.Error } {
     match pt {
         .Boolean => .Boolean,
         .Int32 => {
@@ -61,7 +63,13 @@ priv fn arrow_type_of(pt: parquet.PhysicalType, converted: Option<i32>) -> arrow
                 .None => .Binary,
             }
         },
-        _ => fail .UnsupportedType,
+        .Int96 => .Timestamp { unit: .Nanosecond, timezone: .None },
+        .FixedLenByteArray => {
+            if type_length == 0 || type_length > 2_147_483_647 {
+                fail .UnsupportedSchema
+            }
+            .FixedSizeBinary { byte_width: type_length.to_i32() }
+        },
     }
 }
 
@@ -94,8 +102,12 @@ priv fn build_plan_node(
         .Some(pt) => {
             let leaf_id: u64 = next_leaf
             next_leaf += 1
-            leaf_plans.push(LeafPlan { max_def: def, max_rep: rep_base, phys_type: pt })
-            let dt: arrow.DataType = arrow_type_of(pt, converted)?
+            let tlen: u64 = match elems[at].type_length {
+                .Some(t) => if t < 0 { fail .InvalidThrift } else { t.to_u64() },
+                .None => 0,
+            }
+            leaf_plans.push(LeafPlan { max_def: def, max_rep: rep_base, phys_type: pt, type_length: tlen })
+            let dt: arrow.DataType = arrow_type_of(pt, converted, tlen)?
             PlanNode {
                 field: arrow.Field.new(name, move dt, nullable),
                 def_level: def,

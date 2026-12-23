@@ -112,7 +112,42 @@ priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, id
             }
             arrow.Array.Binary(a)
         },
-        _ => fail .UnsupportedType,
+        .Int96 => {
+            let src: [u8] = ld.values.view_of()
+            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 8)
+            for e in ids {
+                let at: u64 = e * 12
+                let nanos_of_day: i64 = std.bytes.load_i64_le(src, at)
+                let julian: i32 = std.bytes.load_i32_le(src, at + 8)
+                let days: i64 = julian.to_i64() - 2_440_588
+                let v: i64 = days.wrapping_mul(86_400_000_000_000).wrapping_add(nanos_of_day)
+                vals.push_u64_le(v.to_u64())
+            }
+            let dt: arrow.DataType = .Timestamp { unit: .Nanosecond, timezone: .None }
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move vals), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .FixedLenByteArray => {
+            let width: u64 = match node.field.data_type {
+                .FixedSizeBinary { byte_width } => byte_width.to_u64(),
+                _ => fail .UnsupportedType,
+            }
+            let src: [u8] = ld.values.view_of()
+            let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * width)
+            for e in ids {
+                raw.push_bytes(src[e * width..e * width + width])
+            }
+            let a: arrow.FixedSizeBinaryArray = try {
+                arrow.FixedSizeBinaryArray.from_parts(width.to_i32(), arrow.Buffer.from_bytes(move raw), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.FixedSizeBinary(a)
+        },
     }
 }
 
