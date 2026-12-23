@@ -151,6 +151,100 @@ pub fn inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+/// Parse an integer, or None.
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse an unsigned integer, or None.
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse a float, or None.
+priv fn parse_f64_opt(raw: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(raw)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Parse a comparison operator name.
+priv fn parse_op(name: str) -> Option<parquet.CmpOp> {
+    if name == "eq" {
+        .Some(.Eq)
+    } else if name == "ne" {
+        .Some(.Ne)
+    } else if name == "lt" {
+        .Some(.Lt)
+    } else if name == "le" {
+        .Some(.Le)
+    } else if name == "gt" {
+        .Some(.Gt)
+    } else if name == "ge" {
+        .Some(.Ge)
+    } else {
+        .None
+    }
+}
+
+/// Filter a Parquet file by one column predicate, writing the kept row groups.
+pub fn filter_file(
+    in_path: str,
+    out_path: str,
+    column_raw: str,
+    op_raw: str,
+    value_raw: str,
+) -> u8 needs { std.sys.Fs } {
+    let column: u64 = match parse_u64_opt(column_raw) {
+        .Some(x) => x,
+        .None => return 1,
+    }
+    let op: parquet.CmpOp = match parse_op(op_raw) {
+        .Some(x) => x,
+        .None => return 1,
+    }
+    try {
+        let data: Vec<u8> = std.sys.Fs.read(in_path)?
+        let meta: parquet.FileMetadata = parquet.read_file_metadata(data)?
+        if meta.row_groups.len() == 0 || column >= meta.row_groups[0].columns.len() {
+            return 1
+        }
+        let pt: parquet.PhysicalType = meta.row_groups[0].columns[column].phys_type
+        let value: parquet.PredValue = if pt == .Int32 || pt == .Int64 {
+            match parse_i64_opt(value_raw) {
+                .Some(x) => .Int { v: x },
+                .None => return 1,
+            }
+        } else if pt == .Float || pt == .Double {
+            match parse_f64_opt(value_raw) {
+                .Some(x) => .Float { v: x },
+                .None => return 1,
+            }
+        } else {
+            .Bytes { v: std.bytes.of_str(value_raw) }
+        }
+        let filters: Vec<parquet.Filter> = []
+        filters.push(parquet.Filter { column: column, op: op, value: value })
+        let (schema, batches) = parquet.decode_file_filtered(data, filters)?
+        let out: Vec<u8> = parquet.encode(schema, batches)?
+        std.sys.Fs.write(out_path, out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        _ => 1,
+    }
+}
+
 /// Whether any argument equals `flag`.
 priv fn argv_has(args: Vec<str>, flag: str) -> bool {
     for a in args {
@@ -162,7 +256,7 @@ priv fn argv_has(args: Vec<str>, flag: str) -> bool {
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("usage: quiver write PATH [snappy] | convert IN OUT  | ipc2parquet IN.arrow OUT.parquet | inspect PATH\n") ?? ()
+    std.sys.Stdio.write_out("usage: quiver write PATH [snappy] | convert IN OUT  | ipc2parquet IN.arrow OUT.parquet | inspect PATH | filter IN OUT COLUMN OP VALUE\n") ?? ()
     1
 }
 
@@ -217,6 +311,8 @@ pub fn main() -> u8 {
             ipc_to_parquet(args[1], args[2])
         } else if args.len() >= 2 && args[0] == "inspect" {
             inspect(args[1])
+        } else if args.len() >= 6 && args[0] == "filter" {
+            filter_file(args[1], args[2], args[3], args[4], args[5])
 
         } else {
             usage()

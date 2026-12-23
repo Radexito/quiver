@@ -66,10 +66,13 @@ blood run -- write /tmp/quiver_demo.parquet [snappy]
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
 blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
 blood run -- inspect /tmp/out.parquet
+blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 ```
 
-`convert` reads any flat or nested Parquet file and writes it back, and
-`ipc2parquet` bridges Arrow IPC files into Parquet.
+`convert` reads any flat or nested Parquet file and writes it back,
+`ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
+row groups that can match one column predicate (0-based column index, op one of
+`eq ne lt le gt ge`).
 
 ## Layout
 
