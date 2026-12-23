@@ -105,7 +105,10 @@ priv fn decode_entries(
                 fail .Truncated
             }
             if max_rep_u > 0 {
-                decode_rle_hybrid(body[0..rl], bit_width(max_rep_u), nvals, mut reps)?
+                decode_rle_hybrid(body[0..rl], bit_width(max_rep_u), nvals, mut level_scratch)?
+                for v in level_scratch {
+                    reps.push(v)
+                }
             } else if rl != 0 {
                 fail .InvalidPage
             }
@@ -115,7 +118,10 @@ priv fn decode_entries(
         } else {
             if max_rep_u > 0 {
                 if ph.rep_level_encoding == 4 {
-                    let used: u64 = decode_legacy_bitpacked(raw[voff..], bit_width(max_rep_u), nvals, mut reps)?
+                    let used: u64 = decode_legacy_bitpacked(raw[voff..], bit_width(max_rep_u), nvals, mut level_scratch)?
+                    for v in level_scratch {
+                        reps.push(v)
+                    }
                     voff += used
                 } else {
                     if raw.len() < 4 {
@@ -125,7 +131,10 @@ priv fn decode_entries(
                     if rlen > raw.len() - 4 {
                         fail .Truncated
                     }
-                    decode_rle_hybrid(raw[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
+                    decode_rle_hybrid(raw[4..4 + rlen], bit_width(max_rep_u), nvals, mut level_scratch)?
+                    for v in level_scratch {
+                        reps.push(v)
+                    }
                     voff = 4 + rlen
                 }
             }

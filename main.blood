@@ -83,6 +83,7 @@ pub fn convert(
     v2: bool,
     dictionary: parquet.DictionaryMode,
     bloom: bool,
+    max_page_rows: u64,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let data: Vec<u8> = std.sys.Fs.read(in_path)?
@@ -92,6 +93,7 @@ pub fn convert(
             page_version: if v2 { .V2 } else { .V1 },
             dictionary: dictionary,
             bloom_filter: bloom,
+            max_page_rows: max_page_rows,
         }
         let out: Vec<u8> = parquet.encode_with(schema, batches, options)?
         std.sys.Fs.write(out_path, out)?
@@ -321,7 +323,15 @@ pub fn main() -> u8 {
                     v2 = true
                 }
             }
-            convert(args[1], args[2], int96, v2, dictionary, argv_has(args, "bloom"))
+            convert(
+                args[1],
+                args[2],
+                int96,
+                v2,
+                dictionary,
+                argv_has(args, "bloom"),
+                if argv_has(args, "multipage") { 128 } else { 0 },
+            )
         } else if args.len() >= 3 && args[0] == "ipc2parquet" {
             ipc_to_parquet(args[1], args[2])
         } else if args.len() >= 2 && args[0] == "inspect" {

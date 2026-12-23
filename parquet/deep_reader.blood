@@ -406,31 +406,39 @@ priv fn assemble_node(
             let (offsets, nulls, elems, child_indices) = {
                 let ld: LeafData = leaves[node.leaf_start]
                 let ids0: IndexSel = indices[0]
-                slot_starts_into(ids0, ld.reps.view_of(), parent_depth, mut starts)
-                if starts.len() != slots {
-                    fail .ColumnCountMismatch
-                }
                 let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity((slots + 1) * 4)
                 offsets.push_u32_le(0)
                 let elems: u64 = 0
-                for si in 0..starts.len() {
-                    let from: u64 = starts[si]
-                    let to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { ids0.len() }
-                    if ld.defs.at(ids0.at(from)).to_u64() >= node.def_level + 1 {
+                let has_marker: bool = false
+                for pos in 0..ids0.len() {
+                    let rep: u64 = if ld.reps.len() == 0 { 0 } else { ld.reps[ids0.at(pos)].to_u64() }
+                    if pos == 0 || rep <= parent_depth {
+                        if pos > 0 {
+                            offsets.push_u32_le(elems.to_u32())
+                        }
+                        if ld.defs.at(pos).to_u64() >= node.def_level + 1 {
+                            elems += 1
+                        } else {
+                            has_marker = true
+                        }
+                    } else if rep == d {
                         elems += 1
                     }
-                    for pos in from + 1..to {
-                        if ld.reps[ids0.at(pos)].to_u64() == d {
-                            elems += 1
-                        }
-                    }
-                    offsets.push_u32_le(elems.to_u32())
                 }
-                let nulls: arrow.NullBuffer = nulls_for(ld, ids0, starts.view_of(), node.def_level)?
+                offsets.push_u32_le(elems.to_u32())
+                let nulls: arrow.NullBuffer = if ld.null_count == 0 {
+                    arrow.NullBuffer.none(slots)
+                } else {
+                    slot_nulls(ld, ids0, slots, parent_depth, node.def_level, mut starts)?
+                }
                 let child_indices: Vec<IndexSel> = Vec.with_capacity(indices.len())
                 for k in 0..indices.len() {
                     let sub: LeafData = leaves[node.leaf_start + k]
-                    child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level, mut starts))
+                    if has_marker {
+                        child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level, mut starts))
+                    } else {
+                        child_indices.push(move indices[k].clone())
+                    }
                 }
                 (move offsets, nulls, elems, move child_indices)
             }
