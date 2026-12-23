@@ -420,3 +420,136 @@ pub fn bench_decode_nested_pages(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+priv fn nested_deep_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let inner_vals = arrow.Int64Builder.with_capacity(rows * 4)
+    let inner_offsets = std.bytes.Bytes.with_capacity((rows * 2 + 1) * 4)
+    inner_offsets.push_u32_le(0)
+    let outer_offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+    outer_offsets.push_u32_le(0)
+    for i in 0..rows {
+        for k in 0..2 {
+            inner_vals.append((i * 2 + k).to_i64())
+            inner_vals.append((i * 2 + k + 100).to_i64())
+            inner_offsets.push_u32_le(((i * 2 + k + 1) * 2).to_u32())
+        }
+        outer_offsets.push_u32_le(((i + 1) * 2).to_u32())
+    }
+    let inner_type: arrow.DataType = .List { item: Box.new(arrow.Field.new("item", .Int64, true)) }
+    let inner: arrow.ListArray = arrow.ListArray.from_parts(
+        arrow.Field.new("item", .Int64, true),
+        false,
+        arrow.Buffer.from_bytes(move inner_offsets),
+        inner_vals.finish(),
+        arrow.NullBuffer.none(rows * 2),
+        0,
+        rows * 2,
+    ) ?? { return .None }
+    let outer: arrow.ListArray = arrow.ListArray.from_parts(
+        arrow.Field.new("item", move inner_type, true),
+        false,
+        arrow.Buffer.from_bytes(move outer_offsets),
+        arrow.Array.List(inner),
+        arrow.NullBuffer.none(rows),
+        0,
+        rows,
+    ) ?? { return .None }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new(
+            "xs",
+            .List { item: Box.new(arrow.Field.new("item", .List { item: Box.new(arrow.Field.new("item", .Int64, true)) }, true)) },
+            true,
+        ),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.List(outer)]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_decode_nested_deep(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match nested_deep_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
+
+priv fn list_struct_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let xs = arrow.Int64Builder.with_capacity(rows * 2)
+    let ss = arrow.StringBuilder.with_capacity(rows * 2, rows * 16)
+    let list_offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+    list_offsets.push_u32_le(0)
+    for i in 0..rows {
+        for k in 0..2 {
+            xs.append((i * 2 + k).to_i64())
+            ss.append(if k == 0 { "even" } else { "odd" }) ?? { return .None }
+        }
+        list_offsets.push_u32_le(((i + 1) * 2).to_u32())
+    }
+    let struct_fields: Vec<arrow.Field> = [
+        arrow.Field.new("x", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ]
+    let st: arrow.StructArray = arrow.StructArray.from_parts(
+        struct_fields.clone(),
+        [xs.finish(), ss.finish()],
+        arrow.NullBuffer.none(rows * 2),
+        rows * 2,
+    ) ?? { return .None }
+    let list: arrow.ListArray = arrow.ListArray.from_parts(
+        arrow.Field.new("item", .Struct { fields: struct_fields }, true),
+        false,
+        arrow.Buffer.from_bytes(move list_offsets),
+        arrow.Array.Struct(st),
+        arrow.NullBuffer.none(rows),
+        0,
+        rows,
+    ) ?? { return .None }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new(
+            "items",
+            .List { item: Box.new(arrow.Field.new("item", .Struct { fields: [
+                arrow.Field.new("x", .Int64, true),
+                arrow.Field.new("s", .Utf8, true),
+            ] }, true)) },
+            true,
+        ),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.List(list)]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_decode_list_struct(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match list_struct_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}

@@ -90,12 +90,12 @@ test "legacy bit packed decoder reads msb first" {
 }
 
 test "definition store keeps narrow and wide levels" {
-    let narrow = DefStore.with_capacity(3, 4)
+    let narrow = LevelStore.with_capacity(3, 4)
     narrow.push(1)
     narrow.push(3)
     assert narrow.len() == 2
     assert narrow.at(1) == 3
-    let wide = DefStore.with_capacity(300, 4)
+    let wide = LevelStore.with_capacity(300, 4)
     wide.push(257)
     wide.push(300)
     assert wide.len() == 2

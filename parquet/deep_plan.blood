@@ -16,22 +16,22 @@ struct LeafPlan {
 /// There is one level pair per entry. Value buffers hold one slot per entry:
 /// null entries keep a placeholder, which is exactly Arrow's layout.
 /// Definition levels, stored as one byte when the schema is shallow enough.
-struct DefStore {
+struct LevelStore {
     priv wide: bool
     priv u8s: Vec<u8>
     priv u32s: Vec<u32>
 }
 
-fn DefStore.with_capacity(max_def: u64, cap: u64) -> DefStore {
+fn LevelStore.with_capacity(max_def: u64, cap: u64) -> LevelStore {
     if max_def > 255 {
-        DefStore { wide: true, u8s: [], u32s: Vec.with_capacity(cap) }
+        LevelStore { wide: true, u8s: [], u32s: Vec.with_capacity(cap) }
     } else {
         let kept: u64 = if max_def == 0 { 0 } else { cap }
-        DefStore { wide: false, u8s: Vec.with_capacity(kept), u32s: [] }
+        LevelStore { wide: false, u8s: Vec.with_capacity(kept), u32s: [] }
     }
 }
 
-fn DefStore.push(mut d: DefStore, v: u32) {
+fn LevelStore.push(mut d: LevelStore, v: u32) {
     if d.wide {
         d.u32s.push(v)
     } else {
@@ -39,17 +39,17 @@ fn DefStore.push(mut d: DefStore, v: u32) {
     }
 }
 
-fn DefStore.len(d: DefStore) -> u64 {
+fn LevelStore.len(d: LevelStore) -> u64 {
     if d.wide { d.u32s.len() } else { d.u8s.len() }
 }
 
-fn DefStore.at(d: DefStore, i: u64) -> u32 {
+fn LevelStore.at(d: LevelStore, i: u64) -> u32 {
     if d.wide { d.u32s[i] } else { d.u8s[i].to_u32() }
 }
 
 struct LeafData {
-    priv reps: Vec<u32>
-    priv defs: DefStore
+    priv reps: LevelStore
+    priv defs: LevelStore
     priv values: std.bytes.Bytes
     priv offsets: std.bytes.Bytes
     priv bool_values: std.bytes.Bytes

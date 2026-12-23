@@ -27,10 +27,10 @@ fn IndexSel.is_identity(s: IndexSel) -> bool {
 }
 
 /// Fill `out` with the positions in `ids` where a parent slot starts.
-priv fn slot_starts_into(ids: IndexSel, reps: [u32], parent_depth: u64, mut out: Vec<u64>) {
+priv fn slot_starts_into(ids: IndexSel, reps: LevelStore, parent_depth: u64, mut out: Vec<u64>) {
     out.clear()
     for pos in 0..ids.len() {
-        if pos == 0 || reps.is_empty() || reps[ids.at(pos)].to_u64() <= parent_depth {
+        if pos == 0 || reps.len() == 0 || reps.at(ids.at(pos)).to_u64() <= parent_depth {
             out.push(pos)
         }
     }
@@ -205,7 +205,7 @@ priv fn filter_elements(
     level: u64,
     mut starts: Vec<u64>,
 ) -> IndexSel {
-    slot_starts_into(ids, ld.reps.view_of(), parent_depth, mut starts)
+    slot_starts_into(ids, ld.reps, parent_depth, mut starts)
     let next: u64 = 0
     let has_marker: bool = for pos in 0..ids.len() {
         let i: u64 = ids.at(pos)
@@ -213,7 +213,7 @@ priv fn filter_elements(
         if is_start {
             next += 1
         }
-        let starts_elem: bool = is_start || ld.reps[i].to_u64() == d
+        let starts_elem: bool = is_start || ld.reps.at(i).to_u64() == d
         if starts_elem && ld.defs.at(i).to_u64() < level + 1 {
             break true
         }
@@ -231,7 +231,7 @@ priv fn filter_elements(
         if is_start {
             next += 1
         }
-        let starts_elem: bool = is_start || ld.reps[i].to_u64() == d
+        let starts_elem: bool = is_start || ld.reps.at(i).to_u64() == d
         if !(starts_elem && ld.defs.at(i).to_u64() < level + 1) {
             kept.push(i)
         }
@@ -248,7 +248,7 @@ priv fn slot_nulls(
     level: u64,
     mut starts: Vec<u64>,
 ) -> arrow.NullBuffer fails { quiver.Error } {
-    slot_starts_into(ids, ld.reps.view_of(), parent_depth, mut starts)
+    slot_starts_into(ids, ld.reps, parent_depth, mut starts)
     if starts.len() != slots {
         fail .UnsupportedSchema
     }
@@ -411,7 +411,7 @@ priv fn assemble_node(
                 let elems: u64 = 0
                 let has_marker: bool = false
                 for pos in 0..ids0.len() {
-                    let rep: u64 = if ld.reps.len() == 0 { 0 } else { ld.reps[ids0.at(pos)].to_u64() }
+                    let rep: u64 = if ld.reps.len() == 0 { 0 } else { ld.reps.at(ids0.at(pos)).to_u64() }
                     if pos == 0 || rep <= parent_depth {
                         if pos > 0 {
                             offsets.push_u32_le(elems.to_u32())

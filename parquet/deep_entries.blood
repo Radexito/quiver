@@ -3,8 +3,8 @@ namespace quiver.parquet
 /// An empty entry buffer, used to move one leaf's data out of a `Vec`.
 fn LeafData.empty() -> LeafData {
     LeafData {
-        reps: [],
-        defs: DefStore.with_capacity(0, 0),
+        reps: LevelStore.with_capacity(0, 0),
+        defs: LevelStore.with_capacity(0, 0),
         values: std.bytes.Bytes.new(),
         offsets: std.bytes.Bytes.new(),
         bool_values: std.bytes.Bytes.new(),
@@ -28,8 +28,8 @@ priv fn decode_entries(
     let max_def: u32 = plan.max_def.to_u32()
     let max_def_u: u64 = plan.max_def
     let max_rep_u: u64 = plan.max_rep
-    let reps: Vec<u32> = Vec.with_capacity(if max_rep_u > 0 { total_values } else { 0 })
-    let stored_defs: DefStore = DefStore.with_capacity(if keep_defs { max_def_u } else { 0 }, total_values)
+    let reps: LevelStore = LevelStore.with_capacity(max_rep_u, total_values)
+    let stored_defs: LevelStore = LevelStore.with_capacity(if keep_defs { max_def_u } else { 0 }, total_values)
     level_scratch.clear()
     level_scratch.reserve(total_values)
     let validity: BitSink = BitSink.with_capacity(if max_def_u > 0 && !keep_defs { (total_values + 7) / 8 } else { 0 })

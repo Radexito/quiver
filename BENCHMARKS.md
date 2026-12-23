@@ -25,7 +25,9 @@ buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
 Decode medians move with machine load; the numbers above are one run and the
 allocation counts are the steadier evidence. The nested path dropped from 74
 to 33 allocations and from 2.63 to 1.11 MB heap after removing the per-list
-slot-start vector (offsets now come from a single pass). The bench suite
+slot-start vector (offsets now come from a single pass), and to 0.93 MB after
+repetition levels were stored as bytes. The suite now also covers nested lists
+and lists of structs. The bench suite
 also covers null-heavy flat data, lists with null/empty entries and null
 elements, struct columns, and long binary/string columns. Byte-array decode
 tracks memory bandwidth: tightening its bounds checks left the time flat, but
