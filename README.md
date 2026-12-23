@@ -12,11 +12,12 @@ writes whole columns.
 
 - `quiver.Table`: an Arrow schema plus record batches, with row/column counts.
 - `quiver.parquet.encode` / `encode_table`: Arrow to Parquet.
-  - Flat schemas, one row group per record batch.
-  - PLAIN values, uncompressed V1 data pages.
+  - One row group per record batch.
+  - PLAIN values, V1 data pages, optional Snappy compression.
   - Boolean, signed/unsigned integers, float32/float64, UTF-8 and binary
     strings, date32/date64, time, timestamp and duration.
-  - REQUIRED and OPTIONAL (definition-level) columns.
+  - Nested `List` and `Struct` columns, with full repetition/definition
+    levels (Dremel shredding).
 - `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow.
   - Reads the footer metadata through Blood's `parquet` package.
   - Handles V1 and V2 data pages, PLAIN and dictionary encodings, and
@@ -69,6 +70,9 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- Nested Arrow types (list, struct, dictionary) are not written or read yet.
+- The reader still assumes a flat schema; nested columns are written but not
+  yet read back. (Blood's own `parquet` metadata parser rejects nested
+  schemas, so the nested reader needs Quiver's own footer parser.)
+- Dictionary-typed Arrow columns are not written.
 - The writer emits PLAIN V1 pages only (optionally Snappy-compressed).
 - Parquet level encodings other than RLE/bit-packed are not decoded.

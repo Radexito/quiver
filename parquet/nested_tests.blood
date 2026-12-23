@@ -1,0 +1,41 @@
+namespace quiver.parquet
+
+test "nested writer emits dremel levels for a list leaf" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested.arrow")?
+        let (schema, batches) = arrow.read_file(data)?
+        // tags = [["a", "b"], [], null]: optional list of optional string.
+        let (reps, defs) = levels_for(schema, batches[0], 3)?
+        assert reps.len() == 4
+        assert reps[0] == 0 && reps[1] == 1 && reps[2] == 0 && reps[3] == 0
+        assert defs[0] == 3 && defs[1] == 3 && defs[2] == 1 && defs[3] == 0
+    }
+}
+
+test "nested writer emits levels through lists of structs and structs of lists" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested.arrow")?
+        let (schema, batches) = arrow.read_file(data)?
+        // events = [[{u, 10}], [], [{v, 30}, {w, 31}]]: optional list of optional struct.
+        let (ereps, edefs) = levels_for(schema.clone(), batches[0], 4)?
+        assert ereps.len() == 4
+        assert ereps[0] == 0 && ereps[1] == 0 && ereps[2] == 0 && ereps[3] == 1
+        assert edefs[0] == 4 && edefs[1] == 1 && edefs[2] == 4 && edefs[3] == 4
+        // nested = [{vals: [1, 2]}, {vals: []}, null]: optional struct with an optional list.
+        let (nreps, ndefs) = levels_for(schema, batches[0], 6)?
+        assert nreps.len() == 4
+        assert nreps[0] == 0 && nreps[1] == 1 && nreps[2] == 0 && nreps[3] == 0
+        assert ndefs[0] == 4 && ndefs[1] == 4 && ndefs[2] == 2 && ndefs[3] == 0
+    }
+}
+
+test "nested writer produces a parquet file" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested.arrow")?
+        let (schema, batches) = arrow.read_file(data)?
+        let out: Vec<u8> = encode(schema, batches)?
+        assert out.len() > 8
+        assert std.bytes.eq(out[0..4], b"PAR1")
+        assert std.bytes.eq(out[out.len() - 4..out.len()], b"PAR1")
+    }
+}

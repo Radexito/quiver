@@ -86,8 +86,22 @@ pub fn convert(in_path: str, out_path: str) -> u8 needs { std.sys.Fs } {
     }
 }
 
+/// Read an Arrow IPC file and write the same data as Parquet.
+pub fn ipc_to_parquet(in_path: str, out_path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let data: Vec<u8> = std.sys.Fs.read(in_path)?
+        let (schema, batches) = arrow.read_file(data)?
+        let out: Vec<u8> = parquet.encode(schema, batches)?
+        std.sys.Fs.write(out_path, out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        _ => 1,
+    }
+}
+
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("usage: quiver write PATH | convert IN OUT\n") ?? ()
+    std.sys.Stdio.write_out("usage: quiver write PATH [snappy] | convert IN OUT | ipc2parquet IN.arrow OUT.parquet\n") ?? ()
     1
 }
 
@@ -103,6 +117,8 @@ pub fn main() -> u8 {
             write_demo(args[1], compression)
         } else if args.len() >= 3 && args[0] == "convert" {
             convert(args[1], args[2])
+        } else if args.len() >= 3 && args[0] == "ipc2parquet" {
+            ipc_to_parquet(args[1], args[2])
         } else {
             usage()
         }

@@ -17,12 +17,58 @@ pub fn Options.default() -> Options {
     Options { compression: .Uncompressed }
 }
 
-/// One flat leaf column: its name and Parquet physical mapping.
-struct ColumnSpec {
+/// The shape of one Arrow field as Parquet sees it.
+enum Shape {
+    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32> }
+    Struct { children: Vec<ShapeField> }
+    List { item: Box<ShapeField> }
+}
+
+struct ShapeField {
     name: str
+    nullable: bool
+    shape: Shape
+}
+
+/// A leaf column's Parquet metadata.
+struct LeafSpec {
+    path: Vec<str>
     phys_type: parquet.PhysicalType
-    repetition: parquet.RepetitionType
     converted_type: Option<i32>
+    max_def: u64
+    max_rep: u64
+}
+
+/// The emission tree: mirrors `Shape` with leaf ids for level writing.
+enum Emit {
+    Leaf { leaf_id: u64, nullable: bool, phys_type: parquet.PhysicalType }
+    Struct { children: Vec<Emit>, nullable: bool }
+    List { item: Box<Emit>, nullable: bool, rep_level: u64 }
+}
+
+/// Per-leaf level and value accumulators for one row group.
+struct LeafWriter {
+    priv defs: Vec<u32>
+    priv reps: Vec<u32>
+    priv values: std.bytes.Bytes
+    priv bool_bits: BitSink
+    priv entries: u64
+}
+
+fn LeafWriter.new() -> LeafWriter {
+    LeafWriter {
+        defs: [],
+        reps: [],
+        values: std.bytes.Bytes.new(),
+        bool_bits: BitSink.new(),
+        entries: 0,
+    }
+}
+
+fn LeafWriter.push_entry(mut w: LeafWriter, rep: u64, def: u64) {
+    w.reps.push(rep.to_u32())
+    w.defs.push(def.to_u32())
+    w.entries += 1
 }
 
 /// Parquet `Type` thrift code.
@@ -93,29 +139,138 @@ pub fn converted_type_of(dt: arrow.DataType) -> Option<i32> {
     }
 }
 
-/// Build the flat column plan for a schema, rejecting nested or unsupported types.
-priv fn plan_columns(schema: arrow.Schema) -> Vec<ColumnSpec> fails { quiver.Error } {
-    if schema.num_fields() == 0 {
-        fail .EmptySchema
+/// Map one Arrow field (consumed) to its Parquet shape.
+priv fn shape_of_field(move f: arrow.Field) -> ShapeField fails { quiver.Error } {
+    let name: str = f.name.clone()
+    let nullable: bool = f.nullable
+    let conv: Option<i32> = converted_type_of(f.data_type)
+    let shape: Shape = match f.data_type {
+        .Boolean => .Leaf { phys_type: .Boolean, converted_type: conv },
+        .Int8 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .Int16 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .Int32 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .UInt8 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .UInt16 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .UInt32 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .Int64 => .Leaf { phys_type: .Int64, converted_type: conv },
+        .UInt64 => .Leaf { phys_type: .Int64, converted_type: conv },
+        .Date32 => .Leaf { phys_type: .Int32, converted_type: conv },
+        .Date64 => .Leaf { phys_type: .Int64, converted_type: conv },
+        .Time32 { .. } => .Leaf { phys_type: .Int32, converted_type: conv },
+        .Time64 { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
+        .Timestamp { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
+        .Duration { .. } => .Leaf { phys_type: .Int64, converted_type: conv },
+        .Float32 => .Leaf { phys_type: .Float, converted_type: conv },
+        .Float64 => .Leaf { phys_type: .Double, converted_type: conv },
+        .Utf8 => .Leaf { phys_type: .ByteArray, converted_type: conv },
+        .LargeUtf8 => .Leaf { phys_type: .ByteArray, converted_type: conv },
+        .Binary => .Leaf { phys_type: .ByteArray, converted_type: conv },
+        .LargeBinary => .Leaf { phys_type: .ByteArray, converted_type: conv },
+        .Struct { fields } => {
+            let kids: Vec<ShapeField> = Vec.with_capacity(fields.len())
+            for child in move fields {
+                kids.push(move shape_of_field(move child)?)
+            }
+            .Struct { children: move kids }
+        },
+        .List { item } => {
+            let box: Box<arrow.Field> = item
+            let inner: arrow.Field = box.take()
+            .List { item: Box.new(move shape_of_field(move inner)?) }
+        },
+        .LargeList { item } => {
+            let box: Box<arrow.Field> = item
+            let inner: arrow.Field = box.take()
+            .List { item: Box.new(move shape_of_field(move inner)?) }
+        },
+        _ => fail .UnsupportedType,
     }
-    let specs: Vec<ColumnSpec> = Vec.with_capacity(schema.num_fields())
-    for f in schema.fields {
-        let pt: parquet.PhysicalType = match physical_type_of(f.data_type) {
-            .Some(t) => t,
-            .None => fail .UnsupportedType,
-        }
-        specs.push(ColumnSpec {
-            name: f.name.clone(),
-            phys_type: pt,
-            repetition: if f.nullable { parquet.RepetitionType.Optional } else { .Required },
-            converted_type: converted_type_of(f.data_type),
-        })
-    }
-    specs
+    ShapeField { name: name, nullable: nullable, shape: move shape }
 }
 
-/// Encode one Arrow record batch as a Parquet file (flat columns, PLAIN values,
-/// uncompressed V1 data pages, one row group per batch).
+/// Build the emission tree and collect leaf specs in depth-first order.
+priv fn plan_emit(
+    move field: ShapeField,
+    parent_path: Vec<str>,
+    def_base: u64,
+    rep_base: u64,
+    mut next_leaf: u64,
+    mut leaves: Vec<LeafSpec>,
+) -> Emit {
+    let path: Vec<str> = parent_path.clone()
+    path.push(field.name.clone())
+    match field.shape {
+        .Leaf { phys_type, converted_type } => {
+            let leaf_id: u64 = next_leaf
+            next_leaf += 1
+            leaves.push(LeafSpec {
+                path: move path,
+                phys_type: phys_type,
+                converted_type: converted_type,
+                max_def: def_base + if field.nullable { 1 } else { 0 },
+                max_rep: rep_base,
+            })
+            Emit.Leaf { leaf_id: leaf_id, nullable: field.nullable, phys_type: phys_type }
+        },
+        .Struct { children } => {
+            let d: u64 = def_base + if field.nullable { 1 } else { 0 }
+            let kids: Vec<Emit> = Vec.with_capacity(children.len())
+            for child in move children {
+                kids.push(move plan_emit(move child, path.clone(), d, rep_base, mut next_leaf, mut leaves))
+            }
+            Emit.Struct { children: move kids, nullable: field.nullable }
+        },
+        .List { item } => {
+            let d: u64 = def_base + if field.nullable { 1 } else { 0 }
+            let rep: u64 = rep_base + 1
+            path.push("list")
+            let box: Box<ShapeField> = item
+            let inner: ShapeField = box.take()
+            let child: Emit = plan_emit(move inner, path, d + 1, rep, mut next_leaf, mut leaves)
+            Emit.List { item: Box.new(move child), nullable: field.nullable, rep_level: rep }
+        },
+    }
+}
+
+/// Build the Parquet shape tree for an Arrow schema.
+priv fn shape_fields(schema: arrow.Schema) -> Vec<ShapeField> fails { quiver.Error } {
+    let shapes: Vec<ShapeField> = Vec.with_capacity(schema.num_fields())
+    let fields: Vec<arrow.Field> = schema.fields.clone()
+    for f in move fields {
+        shapes.push(move shape_of_field(move f)?)
+    }
+    shapes
+}
+
+/// Plan the emission tree and leaf specs for a shape tree.
+priv fn plan_shapes(move shapes: Vec<ShapeField>) -> (Vec<Emit>, Vec<LeafSpec>) {
+    let next_leaf: u64 = 0
+    let leaf_specs: Vec<LeafSpec> = []
+    let roots: Vec<Emit> = Vec.with_capacity(shapes.len())
+    for s in move shapes {
+        roots.push(move plan_emit(move s, [], 0, 0, mut next_leaf, mut leaf_specs))
+    }
+    (move roots, move leaf_specs)
+}
+
+/// Test helper: repetition and definition levels for one leaf column.
+priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64) -> (Vec<u32>, Vec<u32>) fails { quiver.Error } {
+    let shapes: Vec<ShapeField> = shape_fields(schema)?
+    let (roots, specs) = plan_shapes(move shapes)
+    let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
+    for _ in 0..specs.len() {
+        leaves.push(move LeafWriter.new())
+    }
+    for row in 0..batch.num_rows() {
+        for c in 0..roots.len() {
+            emit_array(batch.column(c), row, roots[c], 0, 0, mut leaves)?
+        }
+    }
+    (leaves[leaf_idx].reps.clone(), leaves[leaf_idx].defs.clone())
+}
+
+/// Encode one Arrow record batch as a Parquet file (PLAIN values, V1 pages,
+/// one row group per batch).
 pub fn encode(schema: arrow.Schema, batches: [arrow.RecordBatch]) -> Vec<u8> fails { quiver.Error } {
     encode_with(schema, batches, Options.default())?
 }
@@ -126,23 +281,27 @@ pub fn encode_with(
     batches: [arrow.RecordBatch],
     options: Options,
 ) -> Vec<u8> fails { quiver.Error } {
-    let specs: Vec<ColumnSpec> = plan_columns(schema)?
-    let ncols: u64 = specs.len()
+    if schema.num_fields() == 0 {
+        fail .EmptySchema
+    }
+    let shapes: Vec<ShapeField> = shape_fields(schema)?
+    let schema_shapes: Vec<ShapeField> = shapes.clone()
+    let (roots, leaf_specs) = plan_shapes(move shapes)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
     out.push_bytes(b"PAR1")
     let row_groups: Vec<std.bytes.Bytes> = []
     let num_rows: u64 = 0
     for b in batches {
-        if b.num_columns() != ncols {
+        if b.num_columns() != roots.len() {
             fail .ColumnCountMismatch
         }
         if b.num_rows() == 0 {
             continue
         }
-        row_groups.push(move encode_row_group(b, specs.view_of(), options, mut out)?)
+        row_groups.push(move encode_row_group(b, roots.view_of(), leaf_specs.view_of(), options, mut out)?)
         num_rows += b.num_rows()
     }
-    let footer: std.bytes.Bytes = encode_footer(specs.view_of(), num_rows, row_groups)
+    let footer: std.bytes.Bytes = encode_footer(leaf_specs.view_of(), move schema_shapes, num_rows, row_groups)
     out.push_bytes(footer.view_of())
     out.push_u32_le(footer.len().to_u32())
     out.push_bytes(b"PAR1")
@@ -157,19 +316,30 @@ pub fn encode_table(t: quiver.Table) -> Vec<u8> fails { quiver.Error } {
 /// Append one row group's pages to `out` and return its thrift-encoded `RowGroup`.
 priv fn encode_row_group(
     batch: arrow.RecordBatch,
-    specs: [ColumnSpec],
+    roots: [Emit],
+    specs: [LeafSpec],
     options: Options,
     mut out: std.bytes.Bytes,
 ) -> std.bytes.Bytes fails { quiver.Error } {
+    let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
+    for _ in 0..specs.len() {
+        leaves.push(move LeafWriter.new())
+    }
+    for row in 0..batch.num_rows() {
+        for c in 0..roots.len() {
+            emit_array(batch.column(c), row, roots[c], 0, 0, mut leaves)?
+        }
+    }
     let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
     let total_uncompressed: i64 = 0
-    for c in 0..specs.len() {
-        let arr: view arrow.Array = batch.column(c)
+    let c: u64 = 0
+    for lw in move leaves {
         let page_start: u64 = out.len()
-        let body: std.bytes.Bytes = encode_page_body(arr, specs[c])?
+        let entries: u64 = lw.entries
+        let body: std.bytes.Bytes = encode_page_body(move lw, specs[c])?
         let compressed: Vec<u8> = compress_page(body.view_of(), options.compression)?
         let header: std.bytes.Bytes = encode_data_page_header(
-            batch.num_rows().to_i32(),
+            entries.to_i32(),
             body.len().to_i32(),
             compressed.len().to_i32(),
         )
@@ -177,13 +347,8 @@ priv fn encode_row_group(
         out.push_bytes(compressed)
         let chunk_len: u64 = header.len() + compressed.len()
         total_uncompressed += body.len().to_i64()
-        chunks.push(move encode_column_chunk(
-            specs[c],
-            batch.num_rows(),
-            page_start,
-            chunk_len,
-            options.compression,
-        ))
+        chunks.push(move encode_column_chunk(specs[c], entries, page_start, chunk_len, options.compression))
+        c += 1
     }
     let rg = CompactWriter.new()
     rg.struct_list_field(1, chunks)
@@ -191,6 +356,214 @@ priv fn encode_row_group(
     rg.i64_field(3, batch.num_rows().to_i64())
     rg.stop()
     rg.into_bytes()
+}
+
+/// Emit the level entries for one Arrow slot of a nested column.
+priv fn emit_array(
+    arr: arrow.Array,
+    idx: u64,
+    node: Emit,
+    rep: u64,
+    def: u64,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    match arr {
+        .Boolean(a) => {
+            let valid: bool = a.is_valid(idx)
+            let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
+            if valid {
+                leaves[leaf_id].bool_bits.push(a.value(idx))
+            }
+        },
+        .Primitive(a) => {
+            let valid: bool = a.is_valid(idx)
+            let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
+            if valid {
+                push_primitive_value(a, idx, mut leaves[leaf_id])?
+            }
+        },
+        .Binary(a) => {
+            let valid: bool = a.is_valid(idx)
+            let leaf_id: u64 = emit_leaf_entry(node, rep, def, valid, mut leaves)?
+            if valid {
+                let xs: [u8] = a.bytes_at(idx)
+                if xs.len() > 4_294_967_295 {
+                    fail .ValueTooLarge
+                }
+                leaves[leaf_id].values.push_u32_le(xs.len().to_u32())
+                leaves[leaf_id].values.push_bytes(xs)
+            }
+        },
+        .Struct(s) => emit_struct(s, idx, node, rep, def, mut leaves)?,
+        .List(l) => emit_list(l, idx, node, rep, def, mut leaves)?,
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Push one level entry; returns the leaf id it belongs to.
+priv fn emit_leaf_entry(
+    node: Emit,
+    rep: u64,
+    def: u64,
+    valid: bool,
+    mut leaves: Vec<LeafWriter>,
+) -> u64 fails { quiver.Error } {
+    match node {
+        .Leaf { leaf_id, nullable, .. } => {
+            let d: u64 = def + if valid && nullable { 1 } else { 0 }
+            leaves[leaf_id].push_entry(rep, d)
+            leaf_id
+        },
+        _ => fail .UnsupportedSchema,
+    }
+}
+
+/// Emit absent entries for every leaf under `node`.
+priv fn emit_empty(node: Emit, rep: u64, def: u64, mut leaves: Vec<LeafWriter>) {
+    match node {
+        .Leaf { leaf_id, .. } => leaves[leaf_id].push_entry(rep, def),
+        .Struct { children, .. } => for c in children {
+            emit_empty(c, rep, def, mut leaves)
+        },
+        .List { item, .. } => emit_empty(item.view(), rep, def, mut leaves),
+    }
+}
+
+priv fn emit_struct(
+    s: arrow.StructArray,
+    idx: u64,
+    node: Emit,
+    rep: u64,
+    def: u64,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    match node {
+        .Struct { children, nullable } => {
+            if nullable && !s.is_valid(idx) {
+                emit_empty(node, rep, def, mut leaves)
+                return
+            }
+            let d: u64 = def + if nullable { 1 } else { 0 }
+            for i in 0..children.len() {
+                emit_array(s.column(i), idx, children[i], rep, d, mut leaves)?
+            }
+        },
+        _ => fail .UnsupportedSchema,
+    }
+}
+
+priv fn emit_list(
+    l: arrow.ListArray,
+    idx: u64,
+    node: Emit,
+    rep: u64,
+    def: u64,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    match node {
+        .List { item, nullable, rep_level } => {
+            if nullable && !l.is_valid(idx) {
+                emit_empty(node, rep, def, mut leaves)
+                return
+            }
+            let d: u64 = def + if nullable { 1 } else { 0 }
+            let (start, end) = l.value_range(idx)
+            if start == end {
+                emit_empty(node, rep, d, mut leaves)
+                return
+            }
+            let vals: view arrow.Array = l.values()
+            let k: u64 = start
+            while k < end {
+                let r: u64 = if k == start { rep } else { rep_level }
+                emit_array(vals, k, item.view(), r, d + 1, mut leaves)?
+                k += 1
+            }
+        },
+        _ => fail .UnsupportedSchema,
+    }
+}
+
+/// Append one valid primitive value to a leaf writer.
+priv fn push_primitive_value(
+    a: arrow.PrimitiveArray,
+    idx: u64,
+    mut w: LeafWriter,
+) fails { quiver.Error } {
+    match a.data_type() {
+        .Int8 => w.values.push_u32_le(a.i8_at(idx).to_u32()),
+        .Int16 => w.values.push_u32_le(a.i16_at(idx).to_u32()),
+        .Int32 => w.values.push_u32_le(a.i32_at(idx).to_u32()),
+        .UInt8 => w.values.push_u32_le(a.u8_at(idx).to_u32()),
+        .UInt16 => w.values.push_u32_le(a.u16_at(idx).to_u32()),
+        .UInt32 => w.values.push_u32_le(a.u32_at(idx)),
+        .Int64 => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .UInt64 => w.values.push_u64_le(a.u64_at(idx)),
+        .Date32 => w.values.push_u32_le(a.i32_at(idx).to_u32()),
+        .Time32 { .. } => w.values.push_u32_le(a.i32_at(idx).to_u32()),
+        .Date64 => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Time64 { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Timestamp { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Duration { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Float32 => w.values.push_u32_le(a.f32_at(idx).to_bits()),
+        .Float64 => w.values.push_u64_le(a.f64_at(idx).to_bits()),
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Bits needed to hold values up to `max`.
+priv fn bit_width(max: u64) -> u64 {
+    64 - max.leading_zeros()
+}
+
+/// Bit-pack values in groups of eight, prefixed by an RLE/bit-packed hybrid header.
+priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let groups: u64 = (values.len() + 7) / 8
+    if groups == 0 || width == 0 {
+        return out
+    }
+    write_varint(mut out, (groups << 1) | 1)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for g in 0..groups {
+        for j in 0..8 {
+            let i: u64 = g * 8 + j
+            let v: u64 = if i < values.len() { values[i].to_u64() } else { 0 }
+            acc |= v << bits
+            bits += width
+            while bits >= 8 {
+                out.push_byte(acc.to_u8())
+                acc >>= 8
+                bits -= 8
+            }
+        }
+    }
+    if bits > 0 {
+        out.push_byte(acc.to_u8())
+    }
+    out
+}
+
+/// The page body: repetition levels, definition levels, then PLAIN values.
+priv fn encode_page_body(move lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes fails { quiver.Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if spec.max_rep > 0 {
+        let enc: std.bytes.Bytes = encode_levels(lw.reps.view_of(), bit_width(spec.max_rep))
+        body.push_u32_le(enc.len().to_u32())
+        body.push_bytes(enc.view_of())
+    }
+    if spec.max_def > 0 {
+        let enc: std.bytes.Bytes = encode_levels(lw.defs.view_of(), bit_width(spec.max_def))
+        body.push_u32_le(enc.len().to_u32())
+        body.push_bytes(enc.view_of())
+    }
+    if spec.phys_type == .Boolean {
+        body.push_bytes(lw.bool_bits.finish().view_of())
+    } else {
+        body.push_bytes(lw.values.view_of())
+    }
+    body
 }
 
 /// Compress one V1 page body.
@@ -216,125 +589,6 @@ priv fn compression_code(compression: Compression) -> i32 {
     }
 }
 
-/// The page body: optional definition levels, then PLAIN values.
-priv fn encode_page_body(arr: arrow.Array, spec: ColumnSpec) -> std.bytes.Bytes fails { quiver.Error } {
-    let body: std.bytes.Bytes = std.bytes.Bytes.new()
-    if spec.repetition == .Optional {
-        let levels: std.bytes.Bytes = encode_def_levels(arr)
-        body.push_u32_le(levels.len().to_u32())
-        body.push_bytes(levels.view_of())
-    }
-    encode_plain(arr, spec.phys_type, mut body)?
-    body
-}
-
-/// RLE/bit-packed hybrid definition levels for a flat optional column
-/// (max level 1, bit width 1), emitted as bit-packed groups of eight.
-priv fn encode_def_levels(arr: arrow.Array) -> std.bytes.Bytes {
-    let n: u64 = arr.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let groups: u64 = (n + 7) / 8
-    if groups == 0 {
-        return out
-    }
-    write_varint(mut out, (groups << 1) | 1)
-    for g in 0..groups {
-        let acc: u64 = 0
-        for j in 0..8 {
-            let i: u64 = g * 8 + j
-            if i < n && arr.is_valid(i) {
-                acc |= 1 << j
-            }
-        }
-        out.push_byte(acc.to_u8())
-    }
-    out
-}
-
-/// PLAIN-encode the non-null values of one array.
-priv fn encode_plain(
-    arr: arrow.Array,
-    pt: parquet.PhysicalType,
-    mut out: std.bytes.Bytes,
-) fails { quiver.Error } {
-    match arr {
-        .Boolean(a) => encode_plain_bool(a, mut out),
-        .Primitive(a) => encode_plain_primitive(a, pt, mut out)?,
-        .Binary(a) => encode_plain_binary(a, mut out)?,
-        _ => fail .UnsupportedType,
-    }
-}
-
-priv fn encode_plain_bool(a: arrow.BooleanArray, mut out: std.bytes.Bytes) {
-    let bit: u64 = 0
-    let acc: u64 = 0
-    for i in 0..a.len() {
-        if a.is_valid(i) {
-            if a.value(i) {
-                acc |= 1 << (bit % 8)
-            }
-            bit += 1
-            if bit % 8 == 0 {
-                out.push_byte(acc.to_u8())
-                acc = 0
-            }
-        }
-    }
-    if bit % 8 != 0 {
-        out.push_byte(acc.to_u8())
-    }
-}
-
-priv fn encode_plain_primitive(
-    a: arrow.PrimitiveArray,
-    pt: parquet.PhysicalType,
-    mut out: std.bytes.Bytes,
-) fails { quiver.Error } {
-    let n: u64 = a.len()
-    match a.data_type() {
-        .Int8 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i8_at(i).to_u32()) } },
-        .Int16 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i16_at(i).to_u32()) } },
-        .Int32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
-        .UInt8 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u8_at(i).to_u32()) } },
-        .UInt16 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u16_at(i).to_u32()) } },
-        .UInt32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.u32_at(i)) } },
-        .Int64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
-        .UInt64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.u64_at(i)) } },
-        .Date32 => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
-        .Time32 { .. } => for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.i32_at(i).to_u32()) } },
-        .Date64 => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
-        .Time64 { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
-        .Timestamp { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
-        .Duration { .. } => for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.i64_at(i).to_u64()) } },
-        .Float32 => {
-            if pt != .Float {
-                fail .UnsupportedType
-            }
-            for i in 0..n { if a.is_valid(i) { out.push_u32_le(a.f32_at(i).to_bits()) } }
-        },
-        .Float64 => {
-            if pt != .Double {
-                fail .UnsupportedType
-            }
-            for i in 0..n { if a.is_valid(i) { out.push_u64_le(a.f64_at(i).to_bits()) } }
-        },
-        _ => fail .UnsupportedType,
-    }
-}
-
-priv fn encode_plain_binary(a: arrow.BinaryArray, mut out: std.bytes.Bytes) fails { quiver.Error } {
-    for i in 0..a.len() {
-        if a.is_valid(i) {
-            let xs: [u8] = a.bytes_at(i)
-            if xs.len() > 4_294_967_295 {
-                fail .ValueTooLarge
-            }
-            out.push_u32_le(xs.len().to_u32())
-            out.push_bytes(xs)
-        }
-    }
-}
-
 /// Thrift `PageHeader` for one V1 data page.
 priv fn encode_data_page_header(num_values: i32, uncompressed_len: i32, compressed_len: i32) -> std.bytes.Bytes {
     let dph = CompactWriter.new()
@@ -354,8 +608,8 @@ priv fn encode_data_page_header(num_values: i32, uncompressed_len: i32, compress
 
 /// Thrift `ColumnChunk` with its embedded `ColumnMetaData`.
 priv fn encode_column_chunk(
-    spec: ColumnSpec,
-    num_rows: u64,
+    spec: LeafSpec,
+    entries: u64,
     page_start: u64,
     chunk_len: u64,
     compression: Compression,
@@ -363,9 +617,9 @@ priv fn encode_column_chunk(
     let cm = CompactWriter.new()
     cm.i32_field(1, physical_code(spec.phys_type))
     cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
-    cm.str_list_field(3, [spec.name.clone()])
+    cm.str_list_field(3, spec.path.view_of())
     cm.i32_field(4, compression_code(compression))
-    cm.i64_field(5, num_rows.to_i64())
+    cm.i64_field(5, entries.to_i64())
     cm.i64_field(6, chunk_len.to_i64())
     cm.i64_field(7, chunk_len.to_i64())
     cm.i64_field(9, page_start.to_i64())
@@ -377,40 +631,69 @@ priv fn encode_column_chunk(
     cc.into_bytes()
 }
 
-/// Thrift `SchemaElement` for the root of a flat schema.
-priv fn encode_root_schema(ncols: u64) -> std.bytes.Bytes {
-    let root = CompactWriter.new()
-    root.str_field(4, "arrow_schema")
-    root.i32_field(5, ncols.to_i32())
-    root.stop()
-    root.into_bytes()
-}
-
-/// Thrift `SchemaElement` for one flat leaf column.
-priv fn encode_leaf_schema(spec: ColumnSpec) -> std.bytes.Bytes {
-    let se = CompactWriter.new()
-    se.i32_field(1, physical_code(spec.phys_type))
-    se.i32_field(3, repetition_code(spec.repetition))
-    se.str_field(4, spec.name)
-    match spec.converted_type {
-        .Some(ct) => se.i32_field(6, ct),
-        .None => {},
+/// Encode a list of shapes as thrift `SchemaElement`s, depth first.
+priv fn encode_schema_fields(move fields: Vec<ShapeField>, mut out: Vec<std.bytes.Bytes>) {
+    for f in move fields {
+        match f.shape {
+            .Leaf { phys_type, converted_type } => {
+                let se = CompactWriter.new()
+                se.i32_field(1, physical_code(phys_type))
+                se.i32_field(3, if f.nullable { 1 } else { 0 })
+                se.str_field(4, f.name)
+                match converted_type {
+                    .Some(ct) => se.i32_field(6, ct),
+                    .None => {},
+                }
+                se.stop()
+                out.push(move se.into_bytes())
+            },
+            .Struct { children } => {
+                let se = CompactWriter.new()
+                se.i32_field(3, if f.nullable { 1 } else { 0 })
+                se.str_field(4, f.name)
+                se.i32_field(5, children.len().to_i32())
+                se.stop()
+                out.push(move se.into_bytes())
+                encode_schema_fields(move children, mut out)
+            },
+            .List { item } => {
+                let outer = CompactWriter.new()
+                outer.i32_field(3, if f.nullable { 1 } else { 0 })
+                outer.str_field(4, f.name)
+                outer.i32_field(5, 1)
+                outer.i32_field(6, 3)
+                outer.stop()
+                out.push(move outer.into_bytes())
+                let repeated = CompactWriter.new()
+                repeated.i32_field(3, 2)
+                repeated.str_field(4, "list")
+                repeated.i32_field(5, 1)
+                repeated.stop()
+                out.push(move repeated.into_bytes())
+                let box: Box<ShapeField> = item
+                let inner: ShapeField = box.take()
+                let one: Vec<ShapeField> = []
+                one.push(move inner)
+                encode_schema_fields(move one, mut out)
+            },
+        }
     }
-    se.stop()
-    se.into_bytes()
 }
 
 /// Thrift `FileMetaData` for the whole file.
 priv fn encode_footer(
-    specs: [ColumnSpec],
+    specs: [LeafSpec],
+    move shapes: Vec<ShapeField>,
     num_rows: u64,
     row_groups: Vec<std.bytes.Bytes>,
 ) -> std.bytes.Bytes {
     let schema: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len() + 1)
-    schema.push(move encode_root_schema(specs.len()))
-    for spec in specs {
-        schema.push(move encode_leaf_schema(spec))
-    }
+    let root = CompactWriter.new()
+    root.str_field(4, "arrow_schema")
+    root.i32_field(5, shapes.len().to_i32())
+    root.stop()
+    schema.push(move root.into_bytes())
+    encode_schema_fields(move shapes, mut schema)
     let fm = CompactWriter.new()
     fm.i32_field(1, 1)
     fm.struct_list_field(2, schema)
