@@ -170,3 +170,21 @@ test "parquet writer keeps plain encoding for high cardinality columns" {
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
     assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_page_offset is .None
 }
+
+test "parquet writer can turn dictionary encoding off" {
+    let b = arrow.Int64Builder.with_capacity(1000)
+    for i in 0..1000 {
+        b.append((i % 5).to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("n", .Int64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { dictionary: .Off })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_page_offset is .None
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => assert p.i64_at(7) == 2,
+        _ => assert false,
+    }
+}

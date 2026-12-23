@@ -384,3 +384,17 @@ pub fn bench_decode_binary_heavy(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+pub fn bench_encode_flat_plain(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match flat_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 32)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode_with(schema, batches, quiver.parquet.Options { dictionary: .Off }) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}

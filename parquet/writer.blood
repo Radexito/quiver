@@ -16,12 +16,20 @@ pub enum PageVersion {
     V2
 }
 
+/// Whether low-cardinality columns are dictionary-encoded.
+@derive(Copy, Eq, Show)
+pub enum DictionaryMode {
+    Off
+    Auto
+}
+
 /// Writer settings.
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub compression: Compression = .Uncompressed
     pub int96_timestamps: bool = false
     pub page_version: PageVersion = .V1
+    pub dictionary: DictionaryMode = .Auto
 }
 
 /// Nanoseconds in one Julian day.
@@ -570,7 +578,9 @@ priv fn encode_row_group(
     for lw in move leaves {
         let entries: u64 = lw.entries
         let stats: EncodedStats = compute_stats(lw, specs[c])
-        let _ = lw.try_dictionary(specs[c])
+        if options.dictionary == .Auto {
+            let _ = lw.try_dictionary(specs[c])
+        }
         let pages: EncodedPages = encode_pages(move lw, specs[c], options.page_version == .V2)
         let chunk_start: u64 = out.len()
         let dict_offset: Option<u64> = if pages.dict_len > 0 {
