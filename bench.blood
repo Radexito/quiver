@@ -123,3 +123,49 @@ pub fn bench_decode_nested(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+priv fn struct_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let x = arrow.Int64Builder.with_capacity(rows)
+    let y = arrow.Float64Builder.with_capacity(rows)
+    let name = arrow.StringBuilder.with_capacity(rows, rows * 8)
+    for i in 0..rows {
+        x.append(i.to_i64())
+        y.append((i % 1000).to_f64() / 8.0)
+        name.append("row") ?? { return .None }
+    }
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("x", .Int64, true),
+        arrow.Field.new("y", .Float64, true),
+        arrow.Field.new("name", .Utf8, true),
+    ]
+    let columns: Vec<arrow.Array> = [x.finish(), y.finish(), name.finish()]
+    let st: arrow.StructArray = arrow.StructArray.from_parts(
+        fields.clone(),
+        columns,
+        arrow.NullBuffer.none(rows),
+        rows,
+    ) ?? { return .None }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("s", .Struct { fields: fields }, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.Struct(st)]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_struct(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match struct_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 32)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}

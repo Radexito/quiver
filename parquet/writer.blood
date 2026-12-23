@@ -363,8 +363,11 @@ priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64
                     emit_array(col, row, roots[c], 0, 0, mut leaves)?
                 },
             },
-            _ => for row in 0..batch.num_rows() {
-                emit_array(col, row, roots[c], 0, 0, mut leaves)?
+            .Struct { .. } => match col {
+                .Struct(st) => emit_struct_primitive(st, roots[c], mut leaves)?,
+                _ => for row in 0..batch.num_rows() {
+                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
+                },
             },
         }
     }
@@ -437,8 +440,11 @@ priv fn encode_row_group(
                     emit_array(col, row, roots[c], 0, 0, mut leaves)?
                 },
             },
-            _ => for row in 0..batch.num_rows() {
-                emit_array(col, row, roots[c], 0, 0, mut leaves)?
+            .Struct { .. } => match col {
+                .Struct(st) => emit_struct_primitive(st, roots[c], mut leaves)?,
+                _ => for row in 0..batch.num_rows() {
+                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
+                },
             },
         }
     }
@@ -614,6 +620,139 @@ priv fn list_item_leaf(node: Emit) -> Option<(u64, bool, u64, bool)> {
             _ => .None,
         },
         _ => .None,
+    }
+}
+
+/// Push one struct-child level entry and return the definition level used.
+priv fn struct_entry(
+    mut w: LeafWriter,
+    struct_valid: bool,
+    child_valid: bool,
+    struct_nullable: bool,
+    child_nullable: bool,
+) -> u64 {
+    if !struct_valid {
+        w.push_entry(0, 0)
+        return 0
+    }
+    let d: u64 = if struct_nullable { 1 } else { 0 }
+    if child_valid {
+        let dd: u64 = d + if child_nullable { 1 } else { 0 }
+        w.push_entry(0, dd)
+        dd
+    } else {
+        w.push_entry(0, d)
+        d
+    }
+}
+
+/// Append one primitive child of a struct, hoisting the array dispatch.
+priv fn emit_struct_child(
+    s: arrow.StructArray,
+    child: arrow.Array,
+    mut w: LeafWriter,
+    struct_nullable: bool,
+    child_nullable: bool,
+    pt: parquet.PhysicalType,
+) fails { quiver.Error } {
+    let n: u64 = s.len()
+    match child {
+        .Primitive(a) => for row in 0..n {
+            let sv: bool = !struct_nullable || s.is_valid(row)
+            let cv: bool = sv && a.is_valid(row)
+            if sv && !cv && !child_nullable {
+                fail .SchemaMismatch
+            }
+            let _ = struct_entry(mut w, sv, cv, struct_nullable, child_nullable)
+            if cv {
+                if pt == .Int96 {
+                    push_int96(mut w.values, a.i64_at(row))
+                } else {
+                    push_primitive_value(a, row, mut w)?
+                }
+            }
+        },
+        .Binary(a) => for row in 0..n {
+            let sv: bool = !struct_nullable || s.is_valid(row)
+            let cv: bool = sv && a.is_valid(row)
+            if sv && !cv && !child_nullable {
+                fail .SchemaMismatch
+            }
+            let _ = struct_entry(mut w, sv, cv, struct_nullable, child_nullable)
+            if cv {
+                let xs: [u8] = a.bytes_at(row)
+                if xs.len() > 4_294_967_295 {
+                    fail .ValueTooLarge
+                }
+                w.values.push_u32_le(xs.len().to_u32())
+                w.values.push_bytes(xs)
+            }
+        },
+        .Boolean(a) => for row in 0..n {
+            let sv: bool = !struct_nullable || s.is_valid(row)
+            let cv: bool = sv && a.is_valid(row)
+            if sv && !cv && !child_nullable {
+                fail .SchemaMismatch
+            }
+            let _ = struct_entry(mut w, sv, cv, struct_nullable, child_nullable)
+            if cv {
+                w.bool_bits.push(a.value(row))
+            }
+        },
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// One struct child node, dispatching once per child instead of per row.
+priv fn emit_struct_child_node(
+    s: arrow.StructArray,
+    child: arrow.Array,
+    node: Emit,
+    struct_nullable: bool,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    match node {
+        .Leaf { leaf_id, nullable, phys_type } => emit_struct_child(
+            s,
+            child,
+            mut leaves[leaf_id],
+            struct_nullable,
+            nullable,
+            phys_type,
+        )?,
+        _ => fail .UnsupportedSchema,
+    }
+}
+
+/// Fast path for a struct whose children are primitive leaves.
+priv fn emit_struct_primitive(
+    s: arrow.StructArray,
+    node: Emit,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    let children: [Emit] = match node {
+        .Struct { children, .. } => children.view_of(),
+        _ => fail .UnsupportedSchema,
+    }
+    let struct_nullable: bool = match node {
+        .Struct { nullable, .. } => nullable,
+        _ => false,
+    }
+    let all_leaves: bool = true
+    for c in children {
+        match c {
+            .Leaf { .. } => {},
+            _ => all_leaves = false,
+        }
+    }
+    if !all_leaves {
+        for row in 0..s.len() {
+            emit_struct(s, row, node, 0, 0, mut leaves)?
+        }
+        return
+    }
+    for i in 0..children.len() {
+        emit_struct_child_node(s, s.column(i), children[i], struct_nullable, mut leaves)?
     }
 }
 
