@@ -18,19 +18,16 @@ writes whole columns.
     strings, date32/date64, time, timestamp and duration.
   - Nested `List` and `Struct` columns, with full repetition/definition
     levels (Dremel shredding).
-- `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow (flat).
-  - Reads the footer metadata through Blood's `parquet` package.
+- `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
+  List/Struct schemas.
+  - Quiver's own footer parser (`read_file_metadata`).
   - Handles V1 and V2 data pages, PLAIN, dictionary, DELTA_BINARY_PACKED,
     DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT
     encodings, and RLE-encoded booleans.
   - Decodes Snappy, Gzip and Zstd compressed pages.
-- `quiver.parquet.decode_nested_file`: Parquet to Arrow for any flat or
-  nested List/Struct schema.
-  - Quiver's own footer parser (`read_file_metadata`), since Blood's
-    `parquet` package only accepts flat schemas.
   - Rebuilds nested arrays from repetition/definition levels.
   - A decode followed by an encode reproduces Quiver-written files byte for
-    byte, and pyarrow's nested files read back as equal tables.
+    byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.
 
 Round trips are covered by tests through Blood's own `parquet` reader, and the
@@ -46,12 +43,11 @@ The package has a small demo entry:
 ```sh
 blood run -- write /tmp/quiver_demo.parquet [snappy]
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
-blood run -- deep /tmp/pyarrow_nested.parquet /tmp/quiver_out.parquet
 blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
 blood run -- inspect /tmp/out.parquet
 ```
 
-`convert` uses the flat reader, `deep` the general nested reader, and
+`convert` reads any flat or nested Parquet file and writes it back, and
 `ipc2parquet` bridges Arrow IPC files into Parquet.
 
 ## Layout
@@ -64,8 +60,13 @@ blood run -- inspect /tmp/out.parquet
 | `error.blood` | `quiver.Error` |
 | `parquet/compact.blood` | Thrift compact-protocol writer |
 | `parquet/thrift_reader.blood` | Thrift compact-protocol reader |
+| `parquet/meta_reader.blood` | Parquet footer parser |
 | `parquet/writer.blood` | Arrow to Parquet encoder |
-| `parquet/reader.blood` | Parquet to Arrow decoder |
+| `parquet/encodings.blood` | Delta and byte-stream-split decoders |
+| `parquet/reader.blood` | Shared page and level primitives |
+| `parquet/deep_entries.blood` | Column chunk entry decoder |
+| `parquet/deep_plan.blood` | Parquet schema to Arrow plan |
+| `parquet/deep_reader.blood` | Nested assembly and `decode_file` |
 | `parquet/*_tests.blood` | Tests |
 
 ## Development
@@ -85,5 +86,3 @@ are pinned in `package.lock`.
 - Dictionary-typed Arrow columns are not written.
 - The writer emits PLAIN V1 pages only (optionally Snappy-compressed).
 - Parquet level encodings other than RLE/bit-packed are not decoded.
-- `decode_file` (flat) and `decode_nested_file` (general) are separate paths;
-  they will merge once the general path covers every flat fixture.

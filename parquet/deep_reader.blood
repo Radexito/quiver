@@ -220,7 +220,7 @@ priv fn assemble_node(
 }
 
 /// Read a Parquet file of any flat or nested List/Struct schema into Arrow.
-pub fn decode_nested_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
+pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
     let meta: FileMetadata = read_file_metadata(file)?
     let (schema, nodes, leaf_plans) = plan_schema(meta)?
     let batches: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
