@@ -110,7 +110,8 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- Dictionary-encoded Arrow columns read back as their value type: Parquet has
-  no Arrow dictionary logical type.
+- Dictionary-encoded columns read back as their value type by default;
+  `decode_file_dictionary` rebuilds Arrow Dictionary arrays for root columns
+  (Parquet has no Arrow dictionary logical type to restore exactly).
 - Nested columns cover List and Struct; there is no Map or Union in Arrow's
   package.

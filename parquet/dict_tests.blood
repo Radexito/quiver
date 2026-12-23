@@ -44,3 +44,56 @@ test "parquet writer writes arrow dictionary columns" {
         _ => assert false,
     }
 }
+
+test "dictionary read returns Arrow dictionary columns" {
+    let b = arrow.Int64Builder.new()
+    for i in 0..300 {
+        if i == 7 {
+            b.append_null()
+        } else {
+            b.append((i % 4).to_i64())
+        }
+    }
+    let s = arrow.StringBuilder.new()
+    for i in 0..300 {
+        s.append(if i % 2 == 0 { "even" } else { "odd" })?
+    }
+    let u = arrow.Int64Builder.new()
+    for i in 0..300 {
+        u.append(i.to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("low_int", .Int64, true),
+        arrow.Field.new("low_str", .Utf8, true),
+        arrow.Field.new("unique", .Int64, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema, [b.finish(), s.finish(), u.finish()])?
+    let bytes: Vec<u8> = encode(arrow.RecordBatch.schema(batch).to_owned(), [batch])?
+    let (out_schema, batches) = decode_file_dictionary(bytes)?
+    assert out_schema.fields[0].data_type is .Dictionary { .. }
+    assert out_schema.fields[1].data_type is .Dictionary { .. }
+    assert out_schema.fields[2].data_type == .Int64
+    assert batches[0].num_rows() == 300
+    match batches[0].column(0) {
+        .Dictionary(da) => {
+            assert da.len() == 300
+            assert !da.is_valid(7)
+            let key: u64 = da.key_index(5)
+            match da.values() {
+                .Primitive(v) => assert v.i64_at(key) == 1,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match batches[0].column(1) {
+        .Dictionary(da) => {
+            let key: u64 = da.key_index(0)
+            match da.values() {
+                .Binary(v) => assert v.get_str(key)? == .Some("even"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}

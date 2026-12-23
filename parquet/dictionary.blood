@@ -1,0 +1,171 @@
+namespace quiver.parquet
+
+/// Re-encode one Arrow array as a Dictionary array with Int32 keys.
+///
+/// Returns None for types without a flat PLAIN representation. The distinct
+/// values keep their first-seen order.
+pub fn dictionary_encode(arr: arrow.Array) -> Option<arrow.DictionaryArray> fails { quiver.Error } {
+    match arr {
+        .Primitive(a) => dictionary_encode_primitive(a)?,
+        .Binary(a) => dictionary_encode_binary(a)?,
+        _ => .None,
+    }
+}
+
+priv fn dictionary_encode_primitive(a: arrow.PrimitiveArray) -> Option<arrow.DictionaryArray> fails { quiver.Error } {
+    let dt: arrow.DataType = a.data_type().to_owned()
+    let width: u64 = match arrow.DataType.primitive_byte_width(dt) {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let unique: std.bytes.Bytes = std.bytes.Bytes.new()
+    let keys = arrow.Int32Builder.with_capacity(a.len())
+    let src: [u8] = a.raw_values()
+    let off: u64 = a.offset()
+    for i in 0..a.len() {
+        if !a.is_valid(i) {
+            keys.append_null()
+        } else {
+            let at: u64 = (off + i) * width
+            let v: [u8] = src[at..at + width]
+            let code: u64 = match seen.index_of_slice_opt(v) {
+                .Some(c) => c,
+                .None => {
+                    let c: u64 = seen.len()
+                    let owned: Vec<u8> = std.slice.to_vec(v)
+                    seen.insert(move owned, c.to_u32())
+                    unique.push_bytes(v)
+                    c
+                },
+            }
+            keys.append(code.to_i32())
+        }
+    }
+    let distinct: u64 = seen.len()
+    let values: arrow.PrimitiveArray = try {
+        arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move unique), arrow.NullBuffer.none(distinct), 0, distinct)?
+    } catch {
+        _ => return .None,
+    }
+    let keys_arr: arrow.Array = keys.finish()
+    let keys_prim: arrow.PrimitiveArray = match keys_arr {
+        .Primitive(p) => p,
+        _ => return .None,
+    }
+    let da: arrow.DictionaryArray = try {
+        arrow.DictionaryArray.from_parts(.Int32, false, move keys_prim, arrow.Array.Primitive(values))?
+    } catch {
+        _ => return .None,
+    }
+    .Some(move da)
+}
+
+priv fn dictionary_encode_binary(a: arrow.BinaryArray) -> Option<arrow.DictionaryArray> fails { quiver.Error } {
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let unique_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unique_offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    unique_offsets.push_u32_le(0)
+    let keys = arrow.Int32Builder.with_capacity(a.len())
+    for i in 0..a.len() {
+        if !a.is_valid(i) {
+            keys.append_null()
+        } else {
+            let v: [u8] = a.bytes_at(i)
+            let code: u64 = match seen.index_of_slice_opt(v) {
+                .Some(c) => c,
+                .None => {
+                    let c: u64 = seen.len()
+                    let owned: Vec<u8> = std.slice.to_vec(v)
+                    seen.insert(move owned, c.to_u32())
+                    unique_data.push_bytes(v)
+                    unique_offsets.push_u32_le(unique_data.len().to_u32())
+                    c
+                },
+            }
+            keys.append(code.to_i32())
+        }
+    }
+    let distinct: u64 = seen.len()
+    let kind: arrow.BinaryKind = match a.data_type() {
+        .Utf8 | .LargeUtf8 => .Utf8,
+        _ => .Binary,
+    }
+    let values: arrow.BinaryArray = try {
+        arrow.BinaryArray.from_parts(
+            kind,
+            arrow.Buffer.from_bytes(move unique_offsets),
+            arrow.Buffer.from_bytes(move unique_data),
+            arrow.NullBuffer.none(distinct),
+            0,
+            distinct,
+        )?
+    } catch {
+        _ => return .None,
+    }
+    let keys_arr: arrow.Array = keys.finish()
+    let keys_prim: arrow.PrimitiveArray = match keys_arr {
+        .Primitive(p) => p,
+        _ => return .None,
+    }
+    let da: arrow.DictionaryArray = try {
+        arrow.DictionaryArray.from_parts(.Int32, false, move keys_prim, arrow.Array.Binary(values))?
+    } catch {
+        _ => return .None,
+    }
+    .Some(move da)
+}
+
+/// Read a file, returning dictionary-encoded root columns as Arrow Dictionary.
+///
+/// Only top-level columns are converted; nested columns stay in their decoded
+/// value type.
+pub fn decode_file_dictionary(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
+    let meta: FileMetadata = read_file_metadata(file)?
+    let (schema, batches) = decode_file(file)?
+    let flags: Vec<bool> = Vec.with_capacity(schema.num_fields())
+    for c in 0..schema.num_fields() {
+        let had_dict: bool = if meta.row_groups.len() > 0 && c < meta.row_groups[0].columns.len() {
+            meta.row_groups[0].columns[c].dictionary_page_offset is .Some(_)
+        } else {
+            false
+        }
+        flags.push(had_dict)
+    }
+    let new_fields: Vec<arrow.Field> = Vec.with_capacity(schema.num_fields())
+    for c in 0..schema.num_fields() {
+        let f: arrow.Field = schema.fields[c].clone()
+        if flags[c] {
+            let dt: arrow.DataType = f.data_type.clone()
+            new_fields.push(arrow.Field.new(
+                f.name.clone(),
+                .Dictionary { key_type: .Int32, value_type: Box.new(move dt), ordered: false },
+                f.nullable,
+            ))
+        } else {
+            new_fields.push(move f)
+        }
+    }
+    let new_schema: arrow.Schema = arrow.Schema.new(move new_fields)
+    let out: Vec<arrow.RecordBatch> = Vec.with_capacity(batches.len())
+    for b in batches {
+        let cols: Vec<arrow.Array> = Vec.with_capacity(schema.num_fields())
+        for c in 0..schema.num_fields() {
+            if flags[c] {
+                match dictionary_encode(b.column(c))? {
+                    .Some(da) => cols.push(move arrow.Array.Dictionary(da)),
+                    .None => cols.push(b.column(c).to_owned()),
+                }
+            } else {
+                cols.push(b.column(c).to_owned())
+            }
+        }
+        let nb: arrow.RecordBatch = try {
+            arrow.RecordBatch.new(new_schema.clone(), cols)?
+        } catch {
+            _ => fail .RowCountMismatch,
+        }
+        out.push(move nb)
+    }
+    (new_schema, move out)
+}
