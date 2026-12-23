@@ -1,0 +1,52 @@
+namespace quiver.parquet
+
+test "page indexes record bounds and prune" {
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    b1.append(3)
+    let b2 = arrow.Int64Builder.new()
+    b2.append(100)
+    b2.append(200)
+    let b3 = arrow.Int64Builder.new()
+    b3.append_null()
+    b3.append_null()
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, true)])
+    let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b1.finish()])?
+    let batch2: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b2.finish()])?
+    let batch3: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b3.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch1, batch2, batch3])?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    assert meta.row_groups.len() == 3
+    let cm: ColumnMeta = meta.row_groups[0].columns[0]
+    assert cm.column_index_offset is .Some(_)
+    assert cm.offset_index_offset is .Some(_)
+
+    let oi: OffsetIndex = read_offset_index(bytes, cm)?
+    assert oi.page_locations.len() == 1
+    assert oi.page_locations[0].offset == cm.data_page_offset
+    assert oi.page_locations[0].first_row_index == 0
+
+    let ci: ColumnIndex = read_column_index(bytes, cm)?
+    assert ci.min_values.len() == 1
+    let want_min = std.bytes.Bytes.new()
+    want_min.push_u64_le(1)
+    let want_max = std.bytes.Bytes.new()
+    want_max.push_u64_le(3)
+    assert std.bytes.eq(ci.min_values[0], want_min.view_of())
+    assert std.bytes.eq(ci.max_values[0], want_max.view_of())
+    assert ci.null_counts[0] == 0
+    assert !ci.null_pages[0]
+
+    let preds: Vec<parquet.Predicate> = []
+    preds.push(parquet.Predicate { col_index: 0, op: .Eq, value: .Int { v: 2 } })
+    assert page_can_match(ci, 0, .Int64, preds[0])
+    preds.clear()
+    preds.push(parquet.Predicate { col_index: 0, op: .Eq, value: .Int { v: 100 } })
+    assert !page_can_match(ci, 0, .Int64, preds[0])
+
+    let null_ci: ColumnIndex = read_column_index(bytes, meta.row_groups[2].columns[0])?
+    assert null_ci.null_pages[0]
+    assert null_ci.null_counts[0] == 2
+    assert !page_can_match(null_ci, 0, .Int64, preds[0])
+}

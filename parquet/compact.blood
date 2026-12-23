@@ -125,6 +125,31 @@ pub fn CompactWriter.str_list_field(mut w: CompactWriter, id: i16, vs: [str]) {
     }
 }
 
+pub fn CompactWriter.bool_list_field(mut w: CompactWriter, id: i16, vs: [bool]) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_BOOL_TRUE, vs.len())
+    for v in vs {
+        w.out.push_byte(if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+    }
+}
+
+pub fn CompactWriter.binary_list_field(mut w: CompactWriter, id: i16, vs: [std.bytes.Bytes]) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_BINARY, vs.len())
+    for v in vs {
+        write_varint(mut w.out, v.len())
+        w.out.push_bytes(v.view_of())
+    }
+}
+
+pub fn CompactWriter.i64_list_field(mut w: CompactWriter, id: i16, vs: [i64]) {
+    field_header(mut w, id, CT_LIST)
+    list_header(mut w.out, CT_I64, vs.len())
+    for v in vs {
+        write_varint(mut w.out, zigzag(v))
+    }
+}
+
 pub fn CompactWriter.struct_list_field(mut w: CompactWriter, id: i16, vs: Vec<std.bytes.Bytes>) {
     field_header(mut w, id, CT_LIST)
     list_header(mut w.out, CT_STRUCT, vs.len())

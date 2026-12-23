@@ -86,6 +86,26 @@ enum Emit {
     List { item: Box<Emit>, nullable: bool, rep_level: u64 }
 }
 
+/// One written column chunk, kept until the footer is built.
+struct ChunkInfo {
+    phys_type: parquet.PhysicalType
+    path: Vec<str>
+    dict_offset: Option<u64>
+    chunk_start: u64
+    data_offset: u64
+    chunk_len: u64
+    page_len: u64
+    entries: u64
+    stats: EncodedStats
+}
+
+/// One written row group.
+struct GroupInfo {
+    chunks: Vec<ChunkInfo>
+    total_uncompressed: i64
+    num_rows: u64
+}
+
 /// Per-leaf level and value accumulators for one row group.
 struct LeafWriter {
     priv defs: Vec<u32>
@@ -518,7 +538,7 @@ pub fn encode_with(
     let (roots, leaf_specs) = plan_shapes(move shapes)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
     out.push_bytes(b"PAR1")
-    let row_groups: Vec<std.bytes.Bytes> = []
+    let groups: Vec<GroupInfo> = []
     let num_rows: u64 = 0
     for b in batches {
         if b.num_columns() != roots.len() {
@@ -527,8 +547,28 @@ pub fn encode_with(
         if b.num_rows() == 0 {
             continue
         }
-        row_groups.push(move encode_row_group(b, roots.view_of(), leaf_specs.view_of(), options, mut out)?)
+        groups.push(move encode_row_group(b, roots.view_of(), leaf_specs.view_of(), options, mut out)?)
         num_rows += b.num_rows()
+    }
+    let column_index_locs: Vec<Vec<(u64, u64)>> = write_column_indexes(groups.view_of(), mut out)
+    let offset_index_locs: Vec<Vec<(u64, u64)>> = write_offset_indexes(groups.view_of(), mut out)
+    let row_groups: Vec<std.bytes.Bytes> = Vec.with_capacity(groups.len())
+    for g in 0..groups.len() {
+        let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(groups[g].chunks.len())
+        for c in 0..groups[g].chunks.len() {
+            chunks.push(move encode_column_chunk(
+                groups[g].chunks[c],
+                column_index_locs[g][c],
+                offset_index_locs[g][c],
+                options.compression,
+            ))
+        }
+        let rg = CompactWriter.new()
+        rg.struct_list_field(1, chunks)
+        rg.i64_field(2, groups[g].total_uncompressed)
+        rg.i64_field(3, groups[g].num_rows.to_i64())
+        rg.stop()
+        row_groups.push(move rg.into_bytes())
     }
     let footer: std.bytes.Bytes = encode_footer(leaf_specs.view_of(), move schema_shapes, num_rows, row_groups)
     out.push_bytes(footer.view_of())
@@ -549,7 +589,7 @@ priv fn encode_row_group(
     specs: [LeafSpec],
     options: Options,
     mut out: std.bytes.Bytes,
-) -> std.bytes.Bytes fails { quiver.Error } {
+) -> GroupInfo fails { quiver.Error } {
     let leaves: Vec<LeafWriter> = Vec.with_capacity(specs.len())
     for _ in 0..specs.len() {
         leaves.push(move LeafWriter.new())
@@ -572,7 +612,7 @@ priv fn encode_row_group(
             },
         }
     }
-    let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
+    let chunks: Vec<ChunkInfo> = Vec.with_capacity(specs.len())
     let total_uncompressed: i64 = 0
     let c: u64 = 0
     for lw in move leaves {
@@ -634,24 +674,89 @@ priv fn encode_row_group(
             total_uncompressed += dh.len().to_i64() + data_uncomp.to_i64()
         }
         let chunk_len: u64 = out.len() - chunk_start
-        chunks.push(move encode_column_chunk(
-            specs[c],
-            entries,
-            dict_offset,
-            chunk_start,
-            data_offset,
-            chunk_len,
-            options.compression,
-            move stats,
-        ))
+        let page_len: u64 = out.len() - data_offset
+        chunks.push(move ChunkInfo {
+            phys_type: specs[c].phys_type,
+            path: specs[c].path.clone(),
+            dict_offset: dict_offset,
+            chunk_start: chunk_start,
+            data_offset: data_offset,
+            chunk_len: chunk_len,
+            page_len: page_len,
+            entries: entries,
+            stats: move stats,
+        })
         c += 1
     }
-    let rg = CompactWriter.new()
-    rg.struct_list_field(1, chunks)
-    rg.i64_field(2, total_uncompressed)
-    rg.i64_field(3, batch.num_rows().to_i64())
-    rg.stop()
-    rg.into_bytes()
+    GroupInfo {
+        chunks: move chunks,
+        total_uncompressed: total_uncompressed,
+        num_rows: batch.num_rows(),
+    }
+}
+
+/// Write every column index and record its (offset, length).
+priv fn write_column_indexes(groups: [GroupInfo], mut out: std.bytes.Bytes) -> Vec<Vec<(u64, u64)>> {
+    let locs: Vec<Vec<(u64, u64)>> = Vec.with_capacity(groups.len())
+    for g in 0..groups.len() {
+        let row: Vec<(u64, u64)> = Vec.with_capacity(groups[g].chunks.len())
+        for c in 0..groups[g].chunks.len() {
+            let ci: std.bytes.Bytes = encode_column_index(groups[g].chunks[c])
+            let at: u64 = out.len()
+            out.push_bytes(ci.view_of())
+            row.push((at, ci.len()))
+        }
+        locs.push(move row)
+    }
+    move locs
+}
+
+/// Write every offset index and record its (offset, length).
+priv fn write_offset_indexes(groups: [GroupInfo], mut out: std.bytes.Bytes) -> Vec<Vec<(u64, u64)>> {
+    let locs: Vec<Vec<(u64, u64)>> = Vec.with_capacity(groups.len())
+    for g in 0..groups.len() {
+        let row: Vec<(u64, u64)> = Vec.with_capacity(groups[g].chunks.len())
+        for c in 0..groups[g].chunks.len() {
+            let oi: std.bytes.Bytes = encode_offset_index(groups[g].chunks[c])
+            let at: u64 = out.len()
+            out.push_bytes(oi.view_of())
+            row.push((at, oi.len()))
+        }
+        locs.push(move row)
+    }
+    move locs
+}
+
+/// Thrift `ColumnIndex` for a one-page column chunk.
+priv fn encode_column_index(chunk: ChunkInfo) -> std.bytes.Bytes {
+    let is_null_page: bool = chunk.stats.null_count >= chunk.entries.to_i64()
+    let null_pages: [bool] = [is_null_page]
+    let min_values: [std.bytes.Bytes] = [chunk.stats.min_bytes.clone()]
+    let max_values: [std.bytes.Bytes] = [chunk.stats.max_bytes.clone()]
+    let null_counts: [i64] = [chunk.stats.null_count]
+    let ci = CompactWriter.new()
+    ci.bool_list_field(1, null_pages)
+    ci.binary_list_field(2, min_values)
+    ci.binary_list_field(3, max_values)
+    ci.i32_field(4, 0)
+    ci.i64_list_field(5, null_counts)
+    ci.stop()
+    ci.into_bytes()
+}
+
+/// Thrift `OffsetIndex` for a one-page column chunk.
+priv fn encode_offset_index(chunk: ChunkInfo) -> std.bytes.Bytes {
+    let pl = CompactWriter.new()
+    pl.i64_field(1, chunk.data_offset.to_i64())
+    pl.i32_field(2, chunk.page_len.to_i32())
+    pl.i64_field(3, 0)
+    pl.stop()
+    let pages: Vec<std.bytes.Bytes> = []
+    pages.push(move pl.into_bytes())
+    let oi = CompactWriter.new()
+    oi.struct_list_field(1, pages)
+    oi.stop()
+    oi.into_bytes()
 }
 
 /// Parquet width for an Arrow type whose values can be copied verbatim.
@@ -1571,37 +1676,37 @@ priv fn encode_dictionary_page_header(num_values: i32, uncompressed_len: i32, co
 
 /// Thrift `ColumnChunk` with its embedded `ColumnMetaData`.
 priv fn encode_column_chunk(
-    spec: LeafSpec,
-    entries: u64,
-    dict_offset: Option<u64>,
-    chunk_start: u64,
-    data_offset: u64,
-    chunk_len: u64,
+    chunk: ChunkInfo,
+    column_index: (u64, u64),
+    offset_index: (u64, u64),
     compression: Compression,
-    move stats: EncodedStats,
 ) -> std.bytes.Bytes {
     let cm = CompactWriter.new()
-    cm.i32_field(1, physical_code(spec.phys_type))
-    if dict_offset is .Some(_) {
+    cm.i32_field(1, physical_code(chunk.phys_type))
+    if chunk.dict_offset is .Some(_) {
         cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle), encoding_code(.RleDictionary)])
     } else {
         cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
     }
-    cm.str_list_field(3, spec.path.view_of())
+    cm.str_list_field(3, chunk.path.view_of())
     cm.i32_field(4, compression_code(compression))
-    cm.i64_field(5, entries.to_i64())
-    cm.i64_field(6, chunk_len.to_i64())
-    cm.i64_field(7, chunk_len.to_i64())
-    cm.i64_field(9, data_offset.to_i64())
-    match dict_offset {
+    cm.i64_field(5, chunk.entries.to_i64())
+    cm.i64_field(6, chunk.chunk_len.to_i64())
+    cm.i64_field(7, chunk.chunk_len.to_i64())
+    cm.i64_field(9, chunk.data_offset.to_i64())
+    match chunk.dict_offset {
         .Some(d) => cm.i64_field(11, d.to_i64()),
         .None => {},
     }
-    cm.struct_field(12, encode_statistics(stats))
+    cm.struct_field(12, encode_statistics(chunk.stats))
     cm.stop()
     let cc = CompactWriter.new()
-    cc.i64_field(2, chunk_start.to_i64())
+    cc.i64_field(2, chunk.chunk_start.to_i64())
     cc.struct_field(3, cm.into_bytes())
+    cc.i64_field(4, offset_index.0.to_i64())
+    cc.i32_field(5, offset_index.1.to_i32())
+    cc.i64_field(6, column_index.0.to_i64())
+    cc.i32_field(7, column_index.1.to_i32())
     cc.stop()
     cc.into_bytes()
 }

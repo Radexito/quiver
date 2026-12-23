@@ -1,0 +1,281 @@
+namespace quiver.parquet
+
+/// One entry of a Parquet `OffsetIndex`.
+@derive(Copy, Eq, Show)
+pub struct PageLocation {
+    pub offset: i64
+    pub compressed_page_size: i32
+    pub first_row_index: i64
+}
+
+/// Parquet `OffsetIndex`: where each data page starts.
+@derive(Eq, Show)
+pub struct OffsetIndex {
+    pub page_locations: Vec<PageLocation>
+}
+
+/// Parquet `ColumnIndex`: per-page min/max/null information.
+@derive(Eq, Show)
+pub struct ColumnIndex {
+    pub null_pages: Vec<bool>
+    pub min_values: Vec<Vec<u8>>
+    pub max_values: Vec<Vec<u8>>
+    pub boundary_order: i32
+    pub null_counts: Vec<i64>
+}
+
+/// The byte range of one index inside the file.
+priv fn index_range(file: [u8], at: Option<i64>, len: Option<i32>) -> (u64, u64) fails { quiver.Error } {
+    let off: i64 = match at {
+        .Some(x) => x,
+        .None => fail .InvalidPage,
+    }
+    let size: i32 = match len {
+        .Some(x) => x,
+        .None => fail .InvalidPage,
+    }
+    if off < 0 || size < 0 {
+        fail .InvalidPage
+    }
+    let start: u64 = off.to_u64()
+    let n: u64 = size.to_u64()
+    if start > file.len() || n > file.len() - start {
+        fail .Truncated
+    }
+    (start, n)
+}
+
+/// Read a list of bools (one encoded byte each).
+priv fn read_bool_list(data: [u8], mut r: CompactReader) -> Vec<bool> fails { quiver.Error } {
+    let out: Vec<bool> = []
+    let (etype, count) = read_list_header(data, mut r)?
+    if etype != CT_BOOL_TRUE && etype != CT_BOOL_FALSE {
+        fail .InvalidThrift
+    }
+    out.reserve(count)
+    for _ in 0..count {
+        if r.pos >= data.len() {
+            fail .Truncated
+        }
+        let b: u8 = data[r.pos]
+        r.pos += 1
+        out.push(b == CT_BOOL_TRUE)
+    }
+    out
+}
+
+/// Read a list of binary values.
+priv fn read_binary_list(data: [u8], mut r: CompactReader) -> Vec<Vec<u8>> fails { quiver.Error } {
+    let out: Vec<Vec<u8>> = []
+    let (etype, count) = read_list_header(data, mut r)?
+    if etype != CT_BINARY {
+        fail .InvalidThrift
+    }
+    out.reserve(count)
+    for _ in 0..count {
+        out.push(read_binary(data, mut r)?)
+    }
+    out
+}
+
+/// Read a list of i64 values.
+priv fn read_i64_list(data: [u8], mut r: CompactReader) -> Vec<i64> fails { quiver.Error } {
+    let out: Vec<i64> = []
+    let (etype, count) = read_list_header(data, mut r)?
+    if etype != CT_I64 {
+        fail .InvalidThrift
+    }
+    out.reserve(count)
+    for _ in 0..count {
+        out.push(read_i64(data, mut r)?)
+    }
+    out
+}
+
+/// Read the `OffsetIndex` of a column chunk.
+pub fn read_offset_index(file: [u8], cm: ColumnMeta) -> OffsetIndex fails { quiver.Error } {
+    let (start, n) = index_range(file, cm.offset_index_offset, cm.offset_index_length)?
+    let data: [u8] = file[start..start + n]
+    let r = CompactReader.new(0, data.len())
+    let locations: Vec<PageLocation> = []
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            break
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_LIST {
+            let (etype, count) = read_list_header(data, mut r)?
+            if etype != CT_STRUCT {
+                fail .InvalidThrift
+            }
+            locations.reserve(count)
+            for _ in 0..count {
+                locations.push(read_page_location(data, mut r)?)
+            }
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+    OffsetIndex { page_locations: move locations }
+}
+
+/// Read one `PageLocation` struct.
+priv fn read_page_location(data: [u8], mut r: CompactReader) -> PageLocation fails { quiver.Error } {
+    let offset: i64 = 0
+    let compressed: i32 = 0
+    let first_row: i64 = 0
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            if offset < 0 || compressed < 0 || first_row < 0 {
+                fail .InvalidPage
+            }
+            return PageLocation {
+                offset: offset,
+                compressed_page_size: compressed,
+                first_row_index: first_row,
+            }
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I64 {
+            offset = read_i64(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            compressed = read_i32(data, mut r)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_I64 {
+            first_row = read_i64(data, mut r)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+}
+
+/// Read the `ColumnIndex` of a column chunk.
+pub fn read_column_index(file: [u8], cm: ColumnMeta) -> ColumnIndex fails { quiver.Error } {
+    let (start, n) = index_range(file, cm.column_index_offset, cm.column_index_length)?
+    let data: [u8] = file[start..start + n]
+    let r = CompactReader.new(0, data.len())
+    let null_pages: Vec<bool> = []
+    let min_values: Vec<Vec<u8>> = []
+    let max_values: Vec<Vec<u8>> = []
+    let boundary: i32 = 0
+    let null_counts: Vec<i64> = []
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            if null_pages.len() != min_values.len() || null_pages.len() != max_values.len() {
+                fail .InvalidThrift
+            }
+            return ColumnIndex {
+                null_pages: move null_pages,
+                min_values: move min_values,
+                max_values: move max_values,
+                boundary_order: boundary,
+                null_counts: move null_counts,
+            }
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_LIST {
+            null_pages = read_bool_list(data, mut r)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_LIST {
+            min_values = read_binary_list(data, mut r)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_LIST {
+            max_values = read_binary_list(data, mut r)?
+        } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
+            boundary = read_i32(data, mut r)?
+        } else if fh.field_id == 5 && fh.wire_type == CT_LIST {
+            null_counts = read_i64_list(data, mut r)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, 1)?
+        }
+    }
+}
+
+/// Signed integer page pruning, mirroring the row-group statistics rules.
+priv fn int_match(lo: i64, hi: i64, op: parquet.CmpOp, v: i64) -> bool {
+    match op {
+        .Eq => v >= lo && v <= hi,
+        .Ne => !(lo == hi && lo == v),
+        .Lt => lo < v,
+        .Le => lo <= v,
+        .Gt => hi > v,
+        .Ge => hi >= v,
+    }
+}
+
+/// Whether page `page` of a column index can match `pred`.
+pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred: parquet.Predicate) -> bool {
+    if page >= ci.min_values.len() || page >= ci.max_values.len() {
+        return true
+    }
+    if ci.null_pages[page] {
+        return false
+    }
+    let mn: [u8] = ci.min_values[page].view_of()
+    let mx: [u8] = ci.max_values[page].view_of()
+    match pred.value {
+        .Int { v } => {
+            if pt == .Int32 && mn.len() == 4 && mx.len() == 4 {
+                return int_match(
+                    std.bytes.load_i32_le(mn, 0).to_i64(),
+                    std.bytes.load_i32_le(mx, 0).to_i64(),
+                    pred.op,
+                    v,
+                )
+            }
+            if pt == .Int64 && mn.len() == 8 && mx.len() == 8 {
+                return int_match(
+                    std.bytes.load_i64_le(mn, 0),
+                    std.bytes.load_i64_le(mx, 0),
+                    pred.op,
+                    v,
+                )
+            }
+            true
+        },
+        .Float { v } => {
+            if pt == .Double && mn.len() == 8 && mx.len() == 8 {
+                let lo: f64 = std.f64.from_bits(std.bytes.load_u64_le(mn, 0))
+                let hi: f64 = std.f64.from_bits(std.bytes.load_u64_le(mx, 0))
+                if std.f64.is_nan(lo) || std.f64.is_nan(hi) {
+                    return true
+                }
+                return match pred.op {
+                    .Eq => v >= lo && v <= hi,
+                    .Ne => true,
+                    .Lt => lo < v,
+                    .Le => lo <= v,
+                    .Gt => hi > v,
+                    .Ge => hi >= v,
+                }
+            }
+            true
+        },
+        .Bytes { v } => {
+            if pt == .ByteArray {
+                let c_min: i32 = cmp_bytes(v, mn)
+                let c_max: i32 = cmp_bytes(v, mx)
+                return match pred.op {
+                    .Eq => c_min >= 0 && c_max <= 0,
+                    .Ne => !(c_min == 0 && c_max == 0),
+                    .Lt => cmp_bytes(mn, v) < 0,
+                    .Le => cmp_bytes(mn, v) <= 0,
+                    .Gt => cmp_bytes(mx, v) > 0,
+                    .Ge => cmp_bytes(mx, v) >= 0,
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Lexicographic byte comparison: -1, 0 or 1.
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    if bytes_lt(a, b) {
+        return -1
+    }
+    if bytes_lt(b, a) {
+        return 1
+    }
+    0
+}
