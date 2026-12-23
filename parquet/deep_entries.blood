@@ -32,7 +32,6 @@ priv fn decode_entries(
     let stored_defs: DefStore = DefStore.with_capacity(if keep_defs { max_def_u } else { 0 }, total_values)
     level_scratch.clear()
     level_scratch.reserve(total_values)
-    let scratch_defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 && !keep_defs { 1024 } else { 0 })
     let validity: BitSink = BitSink.with_capacity(if max_def_u > 0 && !keep_defs { (total_values + 7) / 8 } else { 0 })
     let codes: Vec<u32> = []
     let width: u64 = value_width(pt, plan.type_length)
