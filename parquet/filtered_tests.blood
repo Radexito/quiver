@@ -181,3 +181,35 @@ test "multi-page fixture skips pages but keeps every match" {
         assert got == 999
     }
 }
+
+test "multi-filter page skipping keeps every match" {
+    let a = arrow.Int64Builder.with_capacity(1000)
+    let b = arrow.Int64Builder.with_capacity(1000)
+    for i in 0..1000 {
+        a.append(i.to_i64())
+        b.append((1000 - i).to_i64())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("a", .Int64, false),
+        arrow.Field.new("b", .Int64, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [a.finish(), b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { max_page_rows: 128 })?
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 500 } })
+    filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 500 } })
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    let total: u64 = 0
+    for r in rows {
+        total += r.num_rows()
+    }
+    assert total == 1
+    match rows[0].column(0) {
+        .Primitive(p) => assert p.i64_at(0) == 500,
+        _ => assert false,
+    }
+    match rows[0].column(1) {
+        .Primitive(p) => assert p.i64_at(0) == 500,
+        _ => assert false,
+    }
+}

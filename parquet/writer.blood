@@ -1131,13 +1131,13 @@ priv fn emit_list_primitive(
                     leaves[leaf_id].push_entry(0, 0)
                     continue
                 }
-                let (start, end) = l.value_range(row)
-                if start == end {
+                let (from, to) = l.value_range(row)
+                if from == to {
                     leaves[leaf_id].push_entry(0, outer_def)
                     continue
                 }
-                for k in start..end {
-                    let rep: u64 = if k == start { 0 } else { rep_level }
+                for k in from..to {
+                    let rep: u64 = if k == from { 0 } else { rep_level }
                     let valid: bool = a.is_valid(k)
                     let def: u64 = outer_def + 1 + if valid && elem_nullable { 1 } else { 0 }
                     leaves[leaf_id].push_entry(rep, def)

@@ -12,7 +12,8 @@ writes whole columns.
 
 - `quiver.Table`: an Arrow schema plus record batches, with row/column counts.
 - `quiver.parquet.encode` / `encode_table`: Arrow to Parquet.
-  - One row group per record batch.
+  - One row group per record batch, optionally split into data pages
+    (`Options { max_page_rows: n }`).
   - PLAIN or dictionary values, V1 or V2 data pages
     (`Options { page_version: .V2 }`), optional Snappy, Gzip or Zstd
     compression.
@@ -47,8 +48,8 @@ writes whole columns.
     and bloom filters (`read_bloom_filter`, `bloom_can_match`).
   - `decode_file_filtered` prunes whole row groups with column statistics,
     page indexes and bloom filters before decoding them.
-  - For flat schemas with one filter, `decode_file_filtered_rows` also skips
-    non-matching pages of the filter column while decoding.
+  - For flat schemas, `decode_file_filtered_rows` also skips non-matching
+    pages of every filter column while decoding.
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.
