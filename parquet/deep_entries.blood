@@ -1,5 +1,17 @@
 namespace quiver.parquet
 
+/// An empty entry buffer, used to move one leaf's data out of a `Vec`.
+fn LeafData.empty() -> LeafData {
+    LeafData {
+        reps: [],
+        defs: [],
+        values: std.bytes.Bytes.new(),
+        offsets: std.bytes.Bytes.new(),
+        bool_values: std.bytes.Bytes.new(),
+        entries: 0,
+    }
+}
+
 /// Decode one column chunk into per-entry levels and value buffers.
 priv fn decode_entries(
     chunk: [u8],
@@ -248,31 +260,47 @@ priv fn decode_entries(
                 }
             }
         } else if pt == .Int32 || pt == .Float {
-            let vpos: u64 = 0
-            for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
-                if valid {
-                    if vpos > page.len() || page.len() - vpos < 4 {
-                        fail .Truncated
+            if page_nulls == 0 {
+                let span: u64 = nvals * 4
+                if span > page.len() {
+                    fail .Truncated
+                }
+                values.push_bytes(page[0..span])
+            } else {
+                let vpos: u64 = 0
+                for i in 0..nvals {
+                    let valid: bool = defs[i] == max_def
+                    if valid {
+                        if vpos > page.len() || page.len() - vpos < 4 {
+                            fail .Truncated
+                        }
+                        values.push_bytes(page[vpos..vpos + 4])
+                        vpos += 4
+                    } else {
+                        values.push_u32_le(0)
                     }
-                    values.push_bytes(page[vpos..vpos + 4])
-                    vpos += 4
-                } else {
-                    values.push_u32_le(0)
                 }
             }
         } else if pt == .Int64 || pt == .Double {
-            let vpos: u64 = 0
-            for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
-                if valid {
-                    if vpos > page.len() || page.len() - vpos < 8 {
-                        fail .Truncated
+            if page_nulls == 0 {
+                let span: u64 = nvals * 8
+                if span > page.len() {
+                    fail .Truncated
+                }
+                values.push_bytes(page[0..span])
+            } else {
+                let vpos: u64 = 0
+                for i in 0..nvals {
+                    let valid: bool = defs[i] == max_def
+                    if valid {
+                        if vpos > page.len() || page.len() - vpos < 8 {
+                            fail .Truncated
+                        }
+                        values.push_bytes(page[vpos..vpos + 8])
+                        vpos += 8
+                    } else {
+                        values.push_u64_le(0)
                     }
-                    values.push_bytes(page[vpos..vpos + 8])
-                    vpos += 8
-                } else {
-                    values.push_u64_le(0)
                 }
             }
         } else if pt == .ByteArray {

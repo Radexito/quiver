@@ -1,5 +1,15 @@
 namespace quiver.parquet
 
+/// Whether `ids` is exactly `0..ids.len()`, so buffers can be reused as-is.
+priv fn is_identity(ids: [u64]) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] != i {
+            return false
+        }
+    }
+    true
+}
+
 /// Positions in `ids` where a parent slot starts.
 priv fn slot_starts_ids(ids: [u64], reps: [u32], parent_depth: u64) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -36,7 +46,7 @@ priv fn nulls_for(ld: LeafData, ids: [u64], starts: [u64], present: u64) -> arro
 }
 
 /// Build a primitive array from selected entries.
-priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, ids: [u64]) -> arrow.Array fails { quiver.Error } {
+priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalType, ids: [u64]) -> arrow.Array fails { quiver.Error } {
     let len: u64 = ids.len()
     let sink = BitSink.new()
     let nulls: u64 = 0
@@ -56,14 +66,20 @@ priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, id
             _ => fail .InvalidPage,
         }
     }
+    let identity: bool = ids.len() == ld.entries && is_identity(ids)
     match pt {
         .Boolean => {
-            let bits = BitSink.new()
-            for e in ids {
-                bits.push(get_bit(ld.bool_values.view_of(), e))
+            let buf: arrow.Buffer = if identity {
+                arrow.Buffer.from_bytes(move ld.bool_values)
+            } else {
+                let bits = BitSink.new()
+                for e in ids {
+                    bits.push(get_bit(ld.bool_values.view_of(), e))
+                }
+                arrow.Buffer.from_bytes(bits.finish())
             }
             let a: arrow.BooleanArray = try {
-                arrow.BooleanArray.from_parts(arrow.Buffer.from_bytes(bits.finish()), nb, 0, len)?
+                arrow.BooleanArray.from_parts(buf, nb, 0, len)?
             } catch {
                 _ => fail .InvalidPage,
             }
@@ -71,10 +87,15 @@ priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, id
         },
         .Int32 | .Int64 | .Float | .Double => {
             let width: u64 = if pt == .Int64 || pt == .Double { 8 } else { 4 }
-            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * width)
-            let src: [u8] = ld.values.view_of()
-            for e in ids {
-                vals.push_bytes(src[e * width..e * width + width])
+            let buf: arrow.Buffer = if identity {
+                arrow.Buffer.from_bytes(move ld.values)
+            } else {
+                let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * width)
+                let src: [u8] = ld.values.view_of()
+                for e in ids {
+                    vals.push_bytes(src[e * width..e * width + width])
+                }
+                arrow.Buffer.from_bytes(move vals)
             }
             let dt: arrow.DataType = match pt {
                 .Int32 | .Int64 => node.field.data_type.clone(),
@@ -82,26 +103,32 @@ priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, id
                 _ => .Float64,
             }
             let a: arrow.PrimitiveArray = try {
-                arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move vals), nb, 0, len)?
+                arrow.PrimitiveArray.from_parts(move dt, buf, nb, 0, len)?
             } catch {
                 _ => fail .InvalidPage,
             }
             arrow.Array.Primitive(a)
         },
         .ByteArray => {
-            let data: std.bytes.Bytes = std.bytes.Bytes.new()
             let off: std.bytes.Bytes = std.bytes.Bytes.with_capacity((len + 1) * 4)
-            off.push_u32_le(0)
-            let src: [u8] = ld.values.view_of()
-            let offs: [u8] = ld.offsets.view_of()
-            for e in ids {
-                let s: u64 = std.bytes.load_u32_le(offs, e * 4).to_u64()
-                let t: u64 = std.bytes.load_u32_le(offs, (e + 1) * 4).to_u64()
-                if s > t || t > src.len() {
-                    fail .InvalidPage
+            let data: std.bytes.Bytes = if identity {
+                off.push_bytes(ld.offsets.view_of()[0..(len + 1) * 4])
+                move ld.values
+            } else {
+                off.push_u32_le(0)
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let src: [u8] = ld.values.view_of()
+                let offs: [u8] = ld.offsets.view_of()
+                for e in ids {
+                    let s: u64 = std.bytes.load_u32_le(offs, e * 4).to_u64()
+                    let t: u64 = std.bytes.load_u32_le(offs, (e + 1) * 4).to_u64()
+                    if s > t || t > src.len() {
+                        fail .InvalidPage
+                    }
+                    out.push_bytes(src[s..t])
+                    off.push_u32_le(out.len().to_u32())
                 }
-                data.push_bytes(src[s..t])
-                off.push_u32_le(data.len().to_u32())
+                move out
             }
             let kind: arrow.BinaryKind = match node.field.data_type { .Utf8 => .Utf8, _ => .Binary }
             let a: arrow.BinaryArray = try {
@@ -169,33 +196,55 @@ priv fn filter_elements(ids: Vec<u64>, ld: LeafData, parent_depth: u64, d: u64, 
     kept
 }
 
+/// Null buffer for a node's slots, from the first leaf under it.
+priv fn slot_nulls(
+    ld: LeafData,
+    ids: [u64],
+    slots: u64,
+    parent_depth: u64,
+    level: u64,
+) -> arrow.NullBuffer fails { quiver.Error } {
+    let starts: Vec<u64> = slot_starts_ids(ids, ld.reps.view_of(), parent_depth)
+    if starts.len() != slots {
+        fail .UnsupportedSchema
+    }
+    nulls_for(ld, ids, starts.view_of(), level)?
+}
+
 /// Rebuild one node's Arrow array for `slots` parent slots.
+///
+/// Leaves are consumed in order as they are reached, so their buffers can be
+/// moved into the Arrow arrays instead of copied.
 priv fn assemble_node(
     node: PlanNode,
-    leaves: [LeafData],
+    mut leaves: [LeafData],
     indices: [Vec<u64>],
     slots: u64,
     parent_depth: u64,
 ) -> arrow.Array fails { quiver.Error } {
     match node.kind {
-        .Leaf { phys_type } => assemble_leaf(node, leaves[node.leaf_start], phys_type, indices[0].view_of())?,
+        .Leaf { phys_type } => {
+            let ld: LeafData = std.mem.replace(mut leaves[node.leaf_start], LeafData.empty())
+            assemble_leaf(node, move ld, phys_type, indices[0].view_of())?
+        },
         .Struct { children } => {
+            let nulls: arrow.NullBuffer = slot_nulls(
+                leaves[node.leaf_start],
+                indices[0].view_of(),
+                slots,
+                parent_depth,
+                node.def_level,
+            )?
             let cols: Vec<arrow.Array> = Vec.with_capacity(children.len())
             for i in 0..children.len() {
                 let off: u64 = children[i].leaf_start - node.leaf_start
                 let cnt: u64 = children[i].leaf_count
-                cols.push(move assemble_node(children[i], leaves, indices[off..off + cnt], slots, parent_depth)?)
+                cols.push(move assemble_node(children[i], mut leaves, indices[off..off + cnt], slots, parent_depth)?)
             }
             let fields: Vec<arrow.Field> = Vec.with_capacity(children.len())
             for c in children {
                 fields.push(c.field.clone())
             }
-            let ld: LeafData = leaves[node.leaf_start]
-            let starts: Vec<u64> = slot_starts_ids(indices[0].view_of(), ld.reps.view_of(), parent_depth)
-            if starts.len() != slots {
-                fail .UnsupportedSchema
-            }
-            let nulls: arrow.NullBuffer = nulls_for(ld, indices[0].view_of(), starts.view_of(), node.def_level)?
             let sa: arrow.StructArray = try {
                 arrow.StructArray.from_parts(fields, cols, nulls, slots)?
             } catch {
@@ -205,35 +254,38 @@ priv fn assemble_node(
         },
         .List { item } => {
             let d: u64 = parent_depth + 1
-            let ld: LeafData = leaves[node.leaf_start]
-            let ids0: [u64] = indices[0].view_of()
-            let starts: Vec<u64> = slot_starts_ids(ids0, ld.reps.view_of(), parent_depth)
-            if starts.len() != slots {
-                fail .ColumnCountMismatch
-            }
-            let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity((slots + 1) * 4)
-            offsets.push_u32_le(0)
-            let elems: u64 = 0
-            for si in 0..starts.len() {
-                let from: u64 = starts[si]
-                let to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { ids0.len() }
-                if ld.defs[ids0[from]].to_u64() >= node.def_level + 1 {
-                    elems += 1
+            let (offsets, nulls, elems, child_indices) = {
+                let ld: LeafData = leaves[node.leaf_start]
+                let ids0: [u64] = indices[0].view_of()
+                let starts: Vec<u64> = slot_starts_ids(ids0, ld.reps.view_of(), parent_depth)
+                if starts.len() != slots {
+                    fail .ColumnCountMismatch
                 }
-                for pos in from + 1..to {
-                    if ld.reps[ids0[pos]].to_u64() == d {
+                let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity((slots + 1) * 4)
+                offsets.push_u32_le(0)
+                let elems: u64 = 0
+                for si in 0..starts.len() {
+                    let from: u64 = starts[si]
+                    let to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { ids0.len() }
+                    if ld.defs[ids0[from]].to_u64() >= node.def_level + 1 {
                         elems += 1
                     }
+                    for pos in from + 1..to {
+                        if ld.reps[ids0[pos]].to_u64() == d {
+                            elems += 1
+                        }
+                    }
+                    offsets.push_u32_le(elems.to_u32())
                 }
-                offsets.push_u32_le(elems.to_u32())
+                let nulls: arrow.NullBuffer = nulls_for(ld, ids0, starts.view_of(), node.def_level)?
+                let child_indices: Vec<Vec<u64>> = Vec.with_capacity(indices.len())
+                for k in 0..indices.len() {
+                    let sub: LeafData = leaves[node.leaf_start + k]
+                    child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level))
+                }
+                (move offsets, nulls, elems, move child_indices)
             }
-            let nulls: arrow.NullBuffer = nulls_for(ld, ids0, starts.view_of(), node.def_level)?
-            let child_indices: Vec<Vec<u64>> = Vec.with_capacity(indices.len())
-            for k in 0..indices.len() {
-                let sub: LeafData = leaves[node.leaf_start + k]
-                child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level))
-            }
-            let child: arrow.Array = assemble_node(item[0], leaves, child_indices.view_of(), elems, d)?
+            let child: arrow.Array = assemble_node(item[0], mut leaves, child_indices.view_of(), elems, d)?
             let item_field: arrow.Field = item[0].field.clone()
             let la: arrow.ListArray = try {
                 arrow.ListArray.from_parts(
@@ -301,7 +353,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
         for i in 0..nodes.len() {
             let off: u64 = nodes[i].leaf_start
             let cnt: u64 = nodes[i].leaf_count
-            cols.push(move assemble_node(nodes[i], leaves.view_of(), all[off..off + cnt], nrows, 0)?)
+            cols.push(move assemble_node(nodes[i], mut leaves, all[off..off + cnt], nrows, 0)?)
         }
         let batch: arrow.RecordBatch = try {
             arrow.RecordBatch.new(schema.clone(), cols)?
