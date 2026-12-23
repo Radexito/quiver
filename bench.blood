@@ -169,3 +169,163 @@ pub fn bench_encode_struct(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+priv fn flat_nulls_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("n", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+        arrow.Field.new("f", .Boolean, true),
+    ])
+    let nums = arrow.Int64Builder.with_capacity(rows)
+    let strs = arrow.StringBuilder.with_capacity(rows, rows * 16)
+    let flags = arrow.BooleanBuilder.with_capacity(rows)
+    for i in 0..rows {
+        if i % 2 == 0 {
+            nums.append(i.to_i64())
+        } else {
+            nums.append_null()
+        }
+        if i % 3 == 0 {
+            strs.append("some-string-value") ?? { return .None }
+        } else if i % 3 == 1 {
+            strs.append_null()
+        } else {
+            strs.append("x") ?? { return .None }
+        }
+        if i % 4 == 0 {
+            flags.append(true)
+        } else if i % 4 == 1 {
+            flags.append(false)
+        } else {
+            flags.append_null()
+        }
+    }
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [nums.finish(), strs.finish(), flags.finish()],
+    ) ?? { return .None }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_flat_nulls(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match flat_nulls_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 24)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_flat_nulls(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match flat_nulls_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
+
+priv fn list_nulls_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let vals = arrow.Int64Builder.with_capacity(rows * 2)
+    let offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+    offsets.push_u32_le(0)
+    let validity = std.bytes.Bytes.with_capacity((rows + 7) / 8)
+    let acc: u64 = 0
+    let count: u64 = 0
+    for i in 0..rows {
+        let kind: u64 = i % 5
+        let valid: bool = kind != 0
+        let elems: u64 = if !valid || kind == 1 { 0 } else { (i % 3) + 1 }
+        if valid {
+            for k in 0..elems {
+                if (i + k) % 3 == 0 {
+                    vals.append_null()
+                } else {
+                    vals.append((i * 10 + k).to_i64())
+                }
+            }
+        }
+        count += elems
+        offsets.push_u32_le(count.to_u32())
+        if valid {
+            acc |= 1 << (i % 8)
+        }
+        if i % 8 == 7 {
+            validity.push_byte(acc.to_u8())
+            acc = 0
+        }
+    }
+    if rows % 8 != 0 {
+        validity.push_byte(acc.to_u8())
+    }
+    let item: arrow.Field = arrow.Field.new("item", .Int64, true)
+    let nulls: arrow.NullBuffer = arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(move validity), 0, rows) ?? {
+        return .None
+    }
+    let list: arrow.ListArray = arrow.ListArray.from_parts(
+        item,
+        false,
+        arrow.Buffer.from_bytes(move offsets),
+        vals.finish(),
+        nulls,
+        0,
+        rows,
+    ) ?? { return .None }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("xs", .List { item: Box.new(arrow.Field.new("item", .Int64, true)) }, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.List(list)]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_list_nulls(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match list_nulls_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 24)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_list_nulls(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match list_nulls_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}

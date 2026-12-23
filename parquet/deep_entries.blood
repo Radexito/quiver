@@ -148,22 +148,26 @@ priv fn decode_entries(
         }
         let page: [u8] = payload.view_of()
         let page_nulls: u64 = 0
-        for i in 0..nvals {
-            let valid: bool = max_def == 0 || level_scratch[i] == max_def
-            if !valid {
-                page_nulls += 1
-            }
-        }
-        null_count += page_nulls
         if keep_defs {
+            for i in 0..nvals {
+                if max_def != 0 && level_scratch[i] != max_def {
+                    page_nulls += 1
+                }
+            }
             for d in level_scratch {
                 stored_defs.push(d)
             }
-        } else {
+        } else if max_def != 0 {
+            // One pass builds the validity bitmap and counts nulls.
             for d in level_scratch {
-                validity.push(d == max_def)
+                let ok: bool = d == max_def
+                validity.push(ok)
+                if !ok {
+                    page_nulls += 1
+                }
             }
         }
+        null_count += page_nulls
         if is_v2 && ph.num_nulls.to_u64() != page_nulls {
             fail .InvalidPage
         }
@@ -278,14 +282,18 @@ priv fn decode_entries(
         } else if ph.encoding != 0 {
             fail .UnsupportedEncoding
         } else if pt == .Boolean {
-            let k: u64 = 0
-            for i in 0..nvals {
-                let valid: bool = max_def == 0 || level_scratch[i] == max_def
-                if valid {
-                    bool_bits.push(get_bit(page, k))
-                    k += 1
-                } else {
-                    bool_bits.push(false)
+            if page_nulls == 0 {
+                bool_bits.push_bits(page, nvals)
+            } else {
+                let k: u64 = 0
+                for i in 0..nvals {
+                    let valid: bool = level_scratch[i] == max_def
+                    if valid {
+                        bool_bits.push(get_bit(page, k))
+                        k += 1
+                    } else {
+                        bool_bits.push(false)
+                    }
                 }
             }
         } else if pt == .Int32 || pt == .Float {
@@ -334,9 +342,9 @@ priv fn decode_entries(
             }
         } else if pt == .ByteArray {
             let vpos: u64 = 0
-            for i in 0..nvals {
-                let valid: bool = max_def == 0 || level_scratch[i] == max_def
-                if valid {
+            let data_len: u64 = values.len()
+            if page_nulls == 0 {
+                for _ in 0..nvals {
                     if vpos > page.len() || page.len() - vpos < 4 {
                         fail .Truncated
                     }
@@ -347,8 +355,27 @@ priv fn decode_entries(
                     }
                     values.push_bytes(page[vpos..vpos + slen])
                     vpos += slen
+                    data_len += slen
+                    offsets.push_u32_le(data_len.to_u32())
                 }
-                offsets.push_u32_le(values.len().to_u32())
+            } else {
+                for i in 0..nvals {
+                    let valid: bool = level_scratch[i] == max_def
+                    if valid {
+                        if vpos > page.len() || page.len() - vpos < 4 {
+                            fail .Truncated
+                        }
+                        let slen: u64 = std.bytes.load_u32_le(page, vpos).to_u64()
+                        vpos += 4
+                        if slen > page.len() - vpos {
+                            fail .Truncated
+                        }
+                        values.push_bytes(page[vpos..vpos + slen])
+                        vpos += slen
+                        data_len += slen
+                    }
+                    offsets.push_u32_le(data_len.to_u32())
+                }
             }
         } else if pt == .Int96 {
             let vpos: u64 = 0
