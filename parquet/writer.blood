@@ -353,9 +353,10 @@ priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64
     for _ in 0..specs.len() {
         leaves.push(move LeafWriter.new())
     }
-    for row in 0..batch.num_rows() {
-        for c in 0..roots.len() {
-            emit_array(batch.column(c), row, roots[c], 0, 0, mut leaves)?
+    for c in 0..roots.len() {
+        let col: view arrow.Array = batch.column(c)
+        for row in 0..batch.num_rows() {
+            emit_array(col, row, roots[c], 0, 0, mut leaves)?
         }
     }
     (leaves[leaf_idx].reps.clone(), leaves[leaf_idx].defs.clone())
@@ -417,9 +418,10 @@ priv fn encode_row_group(
     for _ in 0..specs.len() {
         leaves.push(move LeafWriter.new())
     }
-    for row in 0..batch.num_rows() {
-        for c in 0..roots.len() {
-            emit_array(batch.column(c), row, roots[c], 0, 0, mut leaves)?
+    for c in 0..roots.len() {
+        let col: view arrow.Array = batch.column(c)
+        for row in 0..batch.num_rows() {
+            emit_array(col, row, roots[c], 0, 0, mut leaves)?
         }
     }
     let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
@@ -431,15 +433,16 @@ priv fn encode_row_group(
         let pages: EncodedPages = encode_pages(move lw, specs[c], options.page_version == .V2)
         let chunk_start: u64 = out.len()
         let dict_offset: Option<u64> = if pages.dict_len > 0 {
-            let dict_comp: Vec<u8> = compress_page(pages.dict_body.view_of(), options.compression)?
+            let dict_uncomp: u64 = pages.dict_body.len()
+            let dict_comp: std.bytes.Bytes = compress_page(move pages.dict_body, options.compression)?
             let dh: std.bytes.Bytes = encode_dictionary_page_header(
                 pages.dict_len.to_i32(),
-                pages.dict_body.len().to_i32(),
+                dict_uncomp.to_i32(),
                 dict_comp.len().to_i32(),
             )
             out.push_bytes(dh.view_of())
             out.push_bytes(dict_comp)
-            total_uncompressed += dh.len().to_i64() + pages.dict_body.len().to_i64()
+            total_uncompressed += dh.len().to_i64() + dict_uncomp.to_i64()
             .Some(chunk_start)
         } else {
             .None
@@ -447,8 +450,9 @@ priv fn encode_row_group(
         let data_offset: u64 = out.len()
         let enc: parquet.Encoding = if dict_offset is .Some(_) { .RleDictionary } else { .Plain }
         if options.page_version == .V2 {
-            let values_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
-            let uncomp_len: u64 = pages.levels.len() + pages.data_body.len()
+            let values_uncomp: u64 = pages.data_body.len()
+            let values_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
+            let uncomp_len: u64 = pages.levels.len() + values_uncomp
             let comp_len: u64 = pages.levels.len() + values_comp.len()
             let dh: std.bytes.Bytes = encode_data_page_v2_header(
                 entries.to_i32(),
@@ -466,16 +470,17 @@ priv fn encode_row_group(
             out.push_bytes(values_comp)
             total_uncompressed += dh.len().to_i64() + uncomp_len.to_i64()
         } else {
-            let data_comp: Vec<u8> = compress_page(pages.data_body.view_of(), options.compression)?
+            let data_uncomp: u64 = pages.data_body.len()
+            let data_comp: std.bytes.Bytes = compress_page(move pages.data_body, options.compression)?
             let dh: std.bytes.Bytes = encode_data_page_header(
                 entries.to_i32(),
-                pages.data_body.len().to_i32(),
+                data_uncomp.to_i32(),
                 data_comp.len().to_i32(),
                 enc,
             )
             out.push_bytes(dh.view_of())
             out.push_bytes(data_comp)
-            total_uncompressed += dh.len().to_i64() + pages.data_body.len().to_i64()
+            total_uncompressed += dh.len().to_i64() + data_uncomp.to_i64()
         }
         let chunk_len: u64 = out.len() - chunk_start
         chunks.push(move encode_column_chunk(
@@ -1032,23 +1037,24 @@ priv fn encode_type_order() -> std.bytes.Bytes {
     outer.into_bytes()
 }
 
-/// Compress one V1 page body.
-priv fn compress_page(body: [u8], compression: Compression) -> Vec<u8> fails { quiver.Error } {
+/// Compress one page body. Uncompressed bodies pass through without a copy.
+priv fn compress_page(move body: std.bytes.Bytes, compression: Compression) -> std.bytes.Bytes fails { quiver.Error } {
     if compression == .Uncompressed {
-        return std.slice.to_vec(body)
+        return move body
     }
     if compression == .Snappy {
-        return try {
-            snappy.compress(body)?
+        let compressed: Vec<u8> = try {
+            snappy.compress(body.view_of())?
         } catch {
             _ => fail .InvalidPage,
         }
+        return std.bytes.Bytes.from_vec(move compressed)
     }
     if compression == .Gzip {
-        return std.compress.gzip.compress(body)
+        return std.bytes.Bytes.from_vec(std.compress.gzip.compress(body.view_of()))
     }
     if compression == .Zstd {
-        return std.compress.zstd.compress(body)
+        return std.bytes.Bytes.from_vec(std.compress.zstd.compress(body.view_of()))
     }
     fail .UnsupportedCodec
 }

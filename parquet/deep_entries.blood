@@ -23,15 +23,22 @@ priv fn decode_entries(
     let max_def: u32 = plan.max_def.to_u32()
     let max_def_u: u64 = plan.max_def
     let max_rep_u: u64 = plan.max_rep
-    let reps: Vec<u32> = []
-    let defs: Vec<u32> = []
+    let reps: Vec<u32> = Vec.with_capacity(if max_rep_u > 0 { total_values } else { 0 })
+    let defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 { total_values } else { 0 })
     let codes: Vec<u32> = []
-    let values: std.bytes.Bytes = std.bytes.Bytes.new()
-    let offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    let width: u64 = value_width(pt, plan.type_length)
+    let values: std.bytes.Bytes = if pt == .Boolean {
+        std.bytes.Bytes.with_capacity((total_values + 7) / 8)
+    } else if width > 0 {
+        std.bytes.Bytes.with_capacity(total_values * width)
+    } else {
+        std.bytes.Bytes.with_capacity(chunk.len())
+    }
+    let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if pt == .ByteArray { (total_values + 1) * 4 } else { 0 })
     if pt == .ByteArray {
         offsets.push_u32_le(0)
     }
-    let bool_bits: BitSink = BitSink.new()
+    let bool_bits: BitSink = BitSink.with_capacity((total_values + 7) / 8)
     let dict_values: std.bytes.Bytes = std.bytes.Bytes.new()
     let dict_offsets: Vec<u32> = []
     let dict_len: u64 = 0
@@ -48,8 +55,8 @@ priv fn decode_entries(
         pos = body_off + comp
         let nvals: u64 = ph.num_values.to_u64()
         if ph.page_type == 2 {
-            let raw: Vec<u8> = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
-            load_dictionary(pt, raw.view_of(), nvals, mut dict_values, mut dict_offsets, value_width(pt, plan.type_length))?
+            let raw: std.bytes.Bytes = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
+            load_dictionary(pt, raw.view_of(), nvals, mut dict_values, mut dict_offsets, width)?
             dict_len = nvals
             has_dict = true
             continue
@@ -61,7 +68,7 @@ priv fn decode_entries(
         if nvals == 0 || nvals > total_values - seen {
             fail .InvalidPage
         }
-        let payload: Vec<u8> = if is_v2 {
+        let payload: std.bytes.Bytes = if is_v2 {
             if ph.rep_levels_byte_length < 0 || ph.def_levels_byte_length < 0 {
                 fail .UnsupportedSchema
             }
@@ -86,10 +93,12 @@ priv fn decode_entries(
                 if vals_raw.len() != vals_uncomp {
                     fail .InvalidPage
                 }
-                std.slice.to_vec(vals_raw)
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals_uncomp)
+                out.push_bytes(vals_raw)
+                move out
             }
         } else {
-            let raw: Vec<u8> = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
+            let raw: std.bytes.Bytes = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
             let page: [u8] = raw.view_of()
             let voff: u64 = 0
             if max_rep_u > 0 {
@@ -125,7 +134,8 @@ priv fn decode_entries(
                     voff += dlen
                 }
             }
-            std.slice.to_vec(page[voff..])
+            raw.consume(voff)
+            move raw
         }
         let page: [u8] = payload.view_of()
         let page_nulls: u64 = 0

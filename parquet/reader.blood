@@ -143,6 +143,10 @@ fn BitSink.new() -> BitSink {
     BitSink { bytes: std.bytes.Bytes.new(), acc: 0, n: 0 }
 }
 
+fn BitSink.with_capacity(bytes: u64) -> BitSink {
+    BitSink { bytes: std.bytes.Bytes.with_capacity(bytes), acc: 0, n: 0 }
+}
+
 fn BitSink.push(mut s: BitSink, bit: bool) {
     if bit {
         s.acc |= 1 << s.n
@@ -376,12 +380,14 @@ priv fn decompress_page(
     codec: parquet.CompressionCodec,
     body: [u8],
     expected: u64,
-) -> Vec<u8> fails { quiver.Error } {
+) -> std.bytes.Bytes fails { quiver.Error } {
     if codec == .Uncompressed {
         if body.len() != expected {
             fail .InvalidPage
         }
-        return std.slice.to_vec(body)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected)
+        out.push_bytes(body)
+        return out
     }
     if codec == .Snappy {
         let out: Vec<u8> = Vec.with_capacity(expected)
@@ -393,7 +399,7 @@ priv fn decompress_page(
         if n != expected {
             fail .InvalidPage
         }
-        return out
+        return std.bytes.Bytes.from_vec(move out)
     }
     if codec == .Gzip {
         let out: Vec<u8> = try {
@@ -404,7 +410,7 @@ priv fn decompress_page(
         if out.len() != expected {
             fail .InvalidPage
         }
-        return out
+        return std.bytes.Bytes.from_vec(move out)
     }
     if codec == .Zstd {
         let out: Vec<u8> = try {
@@ -415,7 +421,7 @@ priv fn decompress_page(
         if out.len() != expected {
             fail .InvalidPage
         }
-        return out
+        return std.bytes.Bytes.from_vec(move out)
     }
     fail .UnsupportedCodec
 }
