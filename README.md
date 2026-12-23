@@ -20,6 +20,8 @@ writes whole columns.
     levels (Dremel shredding).
   - Arrow `Dictionary` columns become Parquet dictionary pages with
     RLE_DICTIONARY codes.
+  - Per-column statistics (min/max/null count) and `TYPE_DEFINED_ORDER`
+    column orders, so readers can prune row groups.
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
   List/Struct schemas.
   - Quiver's own footer parser (`read_file_metadata`).

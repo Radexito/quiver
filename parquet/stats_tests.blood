@@ -1,0 +1,37 @@
+namespace quiver.parquet
+
+test "parquet statistics enable row group pruning" {
+    let b1 = arrow.Int64Builder.new()
+    b1.append(1)
+    b1.append(2)
+    b1.append(3)
+    let b2 = arrow.Int64Builder.new()
+    b2.append(100)
+    b2.append(200)
+    let b3 = arrow.Int64Builder.new()
+    b3.append_null()
+    b3.append_null()
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, true)])
+    let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b1.finish()])?
+    let batch2: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b2.finish()])?
+    let batch3: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b3.finish()])?
+    let bytes: Vec<u8> = encode(schema, [batch1, batch2, batch3])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups.len() == 3
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.statistics is .Some(st) && st.null_count == .Some(0)
+    assert meta.row_groups[1].columns[0].meta_data is .Some(cm) && cm.statistics is .Some(st) && st.has_min_value && st.has_max_value
+    assert meta.row_groups[2].columns[0].meta_data is .Some(cm) && cm.statistics is .Some(st) && st.null_count == .Some(2)
+    assert meta.leaves[0].has_type_defined_order
+
+    let preds: Vec<parquet.Predicate> = []
+    preds.push(parquet.Predicate { col_index: 0, op: .Eq, value: .Int { v: 2 } })
+    assert parquet.row_group_can_match(meta, 0, preds)?
+    assert !parquet.row_group_can_match(meta, 1, preds)?
+    assert !parquet.row_group_can_match(meta, 2, preds)?
+
+    preds.clear()
+    preds.push(parquet.Predicate { col_index: 0, op: .Gt, value: .Int { v: 50 } })
+    assert !parquet.row_group_can_match(meta, 0, preds)?
+    assert parquet.row_group_can_match(meta, 1, preds)?
+    assert !parquet.row_group_can_match(meta, 2, preds)?
+}
