@@ -1,0 +1,172 @@
+namespace quiver.parquet
+
+/// LSB-first bit cursor over a byte slice.
+struct BitCursor {
+    priv pos: u64
+    priv buf: u64
+    priv bits: u64
+}
+
+fn BitCursor.new() -> BitCursor {
+    BitCursor { pos: 0, buf: 0, bits: 0 }
+}
+
+fn BitCursor.consumed(c: BitCursor) -> u64 {
+    c.pos
+}
+
+/// Take `width` bits (0..=64) from `src`.
+@overflow(wrap)
+fn BitCursor.take(mut c: BitCursor, src: [u8], width: u64) -> u64 {
+    if width == 0 {
+        return 0
+    }
+    while c.bits < width {
+        c.buf |= src[c.pos].to_u64() << c.bits
+        c.pos += 1
+        c.bits += 8
+    }
+    if width == 64 {
+        let v: u64 = c.buf
+        c.buf = 0
+        c.bits = 0
+        return v
+    }
+    let v: u64 = c.buf & ((1 << width) - 1)
+    c.buf >>= width
+    c.bits -= width
+    v
+}
+
+/// Decode a Parquet DELTA_BINARY_PACKED stream into `out`; returns bytes consumed.
+@overflow(wrap)
+pub fn decode_delta_i64(src: [u8], count: u64, mut out: Vec<i64>) -> u64 fails { quiver.Error } {
+    out.clear()
+    if count == 0 {
+        return 0
+    }
+    let pos: u64 = 0
+    let (block_size, p1) = read_uleb(src, pos)?
+    let (mini_per_block, p2) = read_uleb(src, p1)?
+    let (total, p3) = read_uleb(src, p2)?
+    if block_size == 0 || mini_per_block == 0 || block_size % mini_per_block != 0 || mini_per_block > 256 {
+        fail .InvalidThrift
+    }
+    if total != count {
+        fail .InvalidPage
+    }
+    let per_mini: u64 = block_size / mini_per_block
+    let (first_raw, p4) = read_uleb(src, p3)?
+    let first: i64 = unzigzag(first_raw)
+    out.push(first)
+    let prev: i64 = first
+    let at: u64 = p4
+    let widths: Vec<u8> = []
+    while out.len() < count {
+        let (min_raw, p5) = read_uleb(src, at)?
+        let min_delta: i64 = unzigzag(min_raw)
+        at = p5
+        if at + mini_per_block > src.len() {
+            fail .Truncated
+        }
+        widths.clear()
+        for k in 0..mini_per_block {
+            widths.push(src[at + k])
+        }
+        at += mini_per_block
+        for m in 0..mini_per_block {
+            let width: u64 = widths[m].to_u64()
+            if width > 64 {
+                fail .InvalidThrift
+            }
+            let cur = BitCursor.new()
+            for _ in 0..per_mini {
+                let raw: u64 = cur.take(src[at..], width)
+                if out.len() < count {
+                    prev = prev + min_delta + raw.to_i64()
+                    out.push(prev)
+                }
+            }
+            at += cur.consumed()
+            if out.len() >= count {
+                break
+            }
+        }
+    }
+    at
+}
+
+/// Decode DELTA_LENGTH_BYTE_ARRAY into `values` and `offsets` (one slot per value).
+pub fn decode_delta_length_byte_array(
+    src: [u8],
+    count: u64,
+    mut values: std.bytes.Bytes,
+    mut offsets: std.bytes.Bytes,
+) fails { quiver.Error } {
+    let lengths: Vec<i64> = []
+    let used: u64 = decode_delta_i64(src, count, mut lengths)?
+    let pos: u64 = used
+    let end: u64 = src.len()
+    for i in 0..count {
+        let n: u64 = lengths[i].to_u64()
+        if pos > end || n > end - pos {
+            fail .Truncated
+        }
+        values.push_bytes(src[pos..pos + n])
+        pos += n
+        offsets.push_u32_le(values.len().to_u32())
+    }
+}
+
+/// Decode DELTA_BYTE_ARRAY (prefix lengths + delta length byte array suffixes).
+pub fn decode_delta_byte_array(
+    src: [u8],
+    count: u64,
+    mut values: std.bytes.Bytes,
+    mut offsets: std.bytes.Bytes,
+) fails { quiver.Error } {
+    let prefixes: Vec<i64> = []
+    let used: u64 = decode_delta_i64(src, count, mut prefixes)?
+    let suffix_values: std.bytes.Bytes = std.bytes.Bytes.new()
+    let suffix_offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+    suffix_offsets.push_u32_le(0)
+    decode_delta_length_byte_array(src[used..], count, mut suffix_values, mut suffix_offsets)?
+    let prev: Vec<u8> = []
+    for i in 0..count {
+        let p: u64 = prefixes[i].to_u64()
+        if p > prev.len() {
+            fail .InvalidPage
+        }
+        let s: u64 = std.bytes.load_u32_le(suffix_offsets.view_of(), i * 4).to_u64()
+        let e: u64 = std.bytes.load_u32_le(suffix_offsets.view_of(), (i + 1) * 4).to_u64()
+        let start: u64 = values.len()
+        values.push_bytes(prev.view_of()[0..p])
+        values.push_bytes(suffix_values.view_of()[s..e])
+        offsets.push_u32_le(values.len().to_u32())
+        prev.clear()
+        prev.push_bytes(values.view_of()[start..values.len()])
+    }
+}
+
+/// Decode BYTE_STREAM_SPLIT (floats stored as `width` separate byte streams).
+pub fn decode_byte_stream_split(
+    src: [u8],
+    count: u64,
+    width: u64,
+    mut out: std.bytes.Bytes,
+) fails { quiver.Error } {
+    if width != 4 && width != 8 {
+        fail .UnsupportedEncoding
+    }
+    if count == 0 {
+        return
+    }
+    if count > src.len() / width {
+        fail .Truncated
+    }
+    for i in 0..count {
+        for b in 0..width {
+            out.push_byte(src[b * count + i])
+        }
+    }
+}

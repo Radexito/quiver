@@ -1,0 +1,34 @@
+namespace quiver.parquet
+
+test "delta binary packed decodes a tiny stream" {
+    // block 128, 4 miniblocks, 3 values: 1, 3, 6 (deltas 1, 2 with min_delta 1).
+    let src: Vec<u8> = [0x80, 0x01, 0x04, 0x03, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let out: Vec<i64> = []
+    decode_delta_i64(src, 3, mut out)?
+    assert out.len() == 3
+    assert out[0] == 1
+    assert out[1] == 3
+    assert out[2] == 6
+}
+
+test "byte stream split interleaves streams" {
+    // Two f32 values: streams are [0x00, 0x00] [0x00, 0x00] [0x80, 0x00] [0x3f, 0x40].
+    let src: Vec<u8> = [0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x3f, 0x40]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    decode_byte_stream_split(src, 2, 4, mut out)?
+    assert out.len() == 8
+    // 1.0f32 = 0x3f800000, 2.0f32 = 0x40000000, little endian.
+    assert std.bytes.eq(out.view_of()[0..4], b"\x00\x00\x80\x3f")
+    assert std.bytes.eq(out.view_of()[4..8], b"\x00\x00\x00\x40")
+}
+
+test "bit cursor advances across takes" {
+    let c = BitCursor.new()
+    let src: [u8] = [0x09]
+    let r0: u64 = c.take(src, 2)
+    let r1: u64 = c.take(src, 2)
+    let r2: u64 = c.take(src, 2)
+    assert r0 == 1
+    assert r1 == 2
+    assert r2 == 0
+}

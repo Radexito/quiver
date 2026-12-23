@@ -86,3 +86,38 @@ test "nested reader handles flat pyarrow files" {
         assert batches[0].num_rows() == 3
     }
 }
+
+test "nested reader decodes delta and byte stream split encodings" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/encodings.parquet")?
+        let (schema, batches) = decode_nested_file(data)?
+        assert schema.num_fields() == 5
+        let b: arrow.RecordBatch = batches[0]
+        assert b.num_rows() == 6
+        match b.column(0) {
+            .Binary(a) => {
+                assert a.get_str(0)? == .Some("apple")
+                assert a.get_str(1)? == .Some("appliance")
+                assert a.get_str(3)? == .None
+                assert a.get_str(5)? == .Some("")
+            },
+            _ => assert false,
+        }
+        match b.column(2) {
+            .Primitive(p) => {
+                assert p.i64_at(0) == 10
+                assert !p.is_valid(1)
+                assert p.i64_at(2) == -3
+            },
+            _ => assert false,
+        }
+        match b.column(3) {
+            .Primitive(p) => {
+                assert p.f64_at(0) == 0.5
+                assert !p.is_valid(1)
+                assert p.f64_at(2) == -1.25
+            },
+            _ => assert false,
+        }
+    }
+}

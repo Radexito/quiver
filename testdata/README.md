@@ -58,3 +58,22 @@ with pa.OSFile('testdata/nested.arrow', 'wb') as f:
 ```sh
 .tools/blood/blood run -- ipc2parquet testdata/nested.arrow testdata/nested.parquet
 ```
+
+`encodings.parquet` exercises the non-dictionary Parquet encodings:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({
+    's1': pa.array(['apple', 'appliance', 'apply', None, 'banana', ''], pa.string()),
+    's2': pa.array(['x', 'xy', 'xyz', None, 'xyzzy', 'z'], pa.string()),
+    'n': pa.array([10, None, -3, 7, 0, 1], pa.int64()),
+    'f': pa.array([0.5, None, -1.25, 3.0, 0.0, 2.5], pa.float64()),
+    'g': pa.array([1.5, 2.5, None, -0.5, 8.0, 4.0], pa.float32()),
+})
+pq.write_table(t, 'testdata/encodings.parquet', use_dictionary=False,
+               column_encoding={'s1': 'DELTA_BYTE_ARRAY',
+                                's2': 'DELTA_LENGTH_BYTE_ARRAY',
+                                'n': 'DELTA_BINARY_PACKED'},
+               use_byte_stream_split=['f', 'g'],
+               data_page_version='1.0')
+```

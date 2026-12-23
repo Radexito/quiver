@@ -156,6 +156,74 @@ priv fn decode_entries(
                 mut values,
                 mut offsets,
             )?
+        } else if ph.encoding == 5 && (pt == .Int32 || pt == .Int64) {
+            let deltas: Vec<i64> = []
+            let _ = decode_delta_i64(page, nvals - page_nulls, mut deltas)?
+            let vi: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    if pt == .Int32 {
+                        values.push_u32_le(deltas[vi].to_u32())
+                    } else {
+                        values.push_u64_le(deltas[vi].to_u64())
+                    }
+                    vi += 1
+                } else if pt == .Int32 {
+                    values.push_u32_le(0)
+                } else {
+                    values.push_u64_le(0)
+                }
+            }
+        } else if ph.encoding == 6 && pt == .ByteArray {
+            let tmp_values: std.bytes.Bytes = std.bytes.Bytes.new()
+            let tmp_offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+            tmp_offsets.push_u32_le(0)
+            decode_delta_length_byte_array(page, nvals - page_nulls, mut tmp_values, mut tmp_offsets)?
+            let vi: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    let s: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), vi * 4).to_u64()
+                    let t: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), (vi + 1) * 4).to_u64()
+                    values.push_bytes(tmp_values.view_of()[s..t])
+                    vi += 1
+                }
+                offsets.push_u32_le(values.len().to_u32())
+            }
+        } else if ph.encoding == 7 && pt == .ByteArray {
+            let tmp_values: std.bytes.Bytes = std.bytes.Bytes.new()
+            let tmp_offsets: std.bytes.Bytes = std.bytes.Bytes.new()
+            tmp_offsets.push_u32_le(0)
+            decode_delta_byte_array(page, nvals - page_nulls, mut tmp_values, mut tmp_offsets)?
+            let vi: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    let s: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), vi * 4).to_u64()
+                    let t: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), (vi + 1) * 4).to_u64()
+                    values.push_bytes(tmp_values.view_of()[s..t])
+                    vi += 1
+                }
+                offsets.push_u32_le(values.len().to_u32())
+            }
+        } else if ph.encoding == 9 && (pt == .Float || pt == .Double) {
+            let width: u64 = if pt == .Float { 4 } else { 8 }
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            decode_byte_stream_split(page, nvals - page_nulls, width, mut raw)?
+            let raw_bytes: [u8] = raw.view_of()
+            let vi: u64 = 0
+            for i in 0..nvals {
+                let valid: bool = max_def == 0 || defs[i] == max_def
+                if valid {
+                    values.push_bytes(raw_bytes[vi * width..vi * width + width])
+                    vi += 1
+                } else if width == 4 {
+                    values.push_u32_le(0)
+                } else {
+                    values.push_u64_le(0)
+                }
+            }
         } else if ph.encoding != 0 {
             fail .UnsupportedEncoding
         } else if pt == .Boolean {

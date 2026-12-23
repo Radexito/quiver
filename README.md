@@ -20,8 +20,9 @@ writes whole columns.
     levels (Dremel shredding).
 - `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow (flat).
   - Reads the footer metadata through Blood's `parquet` package.
-  - Handles V1 and V2 data pages, PLAIN and dictionary encodings, and
-    RLE-encoded booleans.
+  - Handles V1 and V2 data pages, PLAIN, dictionary, DELTA_BINARY_PACKED,
+    DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT
+    encodings, and RLE-encoded booleans.
   - Decodes Snappy, Gzip and Zstd compressed pages.
 - `quiver.parquet.decode_nested_file`: Parquet to Arrow for any flat or
   nested List/Struct schema.
