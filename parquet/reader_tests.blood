@@ -173,7 +173,7 @@ test "parquet reader round-trips every supported type" {
         schema.clone(),
         [i64b.finish(), i32b.finish(), f64b.finish(), f32b.finish(), boolb.finish(), strb.finish(), binb.finish(), u32b.finish()],
     )?
-    let bytes: Vec<u8> = encode(schema.clone(), [batch])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
     let (out_schema, batches) = decode_file(bytes)?
     assert out_schema == schema
     assert batches.len() == 1
@@ -204,6 +204,29 @@ test "parquet reader keeps row groups" {
     assert batches.len() == 2
     check_i64(batches[0].column(0), [.Some(1), .Some(2)])
     check_i64(batches[1].column(0), [.Some(3)])
+}
+
+test "parquet reader round-trips snappy pages" {
+    let b = arrow.Int64Builder.new()
+    b.append(10)
+    b.append_null()
+    b.append(30)
+    let sb = arrow.StringBuilder.new()
+    sb.append("snappy")?
+    sb.append("pages")?
+    sb.append_null()
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("n", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish(), sb.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { compression: .Snappy })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.codec == .Snappy
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    check_i64(batches[0].column(0), [.Some(10), .None, .Some(30)])
+    check_bytes(batches[0].column(1), [.Some("snappy"), .Some("pages"), .None])
 }
 
 test "parquet reader rejects non-parquet input" {

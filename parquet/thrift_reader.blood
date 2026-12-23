@@ -4,6 +4,7 @@ namespace quiver.parquet
 ///
 /// Like `parquet.ThriftCursor`, it holds only offsets; pass the bytes to each
 /// call so no borrow is stored in the struct.
+@derive(Copy)
 pub struct CompactReader {
     priv pos: u64
     priv end: u64

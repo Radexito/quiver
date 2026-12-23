@@ -19,13 +19,16 @@ writes whole columns.
   - REQUIRED and OPTIONAL (definition-level) columns.
 - `quiver.parquet.decode_file` / `decode_schema`: Parquet to Arrow.
   - Reads the footer metadata through Blood's `parquet` package.
-  - Rebuilds Arrow arrays from PLAIN-encoded, uncompressed V1 pages.
+  - Handles V1 and V2 data pages, PLAIN and dictionary encodings, and
+    RLE-encoded booleans.
+  - Decodes Snappy, Gzip and Zstd compressed pages.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.
 
 Round trips are covered by tests through Blood's own `parquet` reader, and the
 output is verified against Apache Arrow's reference implementation (pyarrow):
-files written by Quiver are read by pyarrow, and a pyarrow file converted by
-Quiver reads back as an equal table.
+files written by Quiver are read by pyarrow, and pyarrow files (including its
+default dictionary-encoded, Snappy-compressed V2 pages) converted by Quiver
+read back as equal tables. Fixtures live in `testdata/`.
 
 ## CLI
 
@@ -66,6 +69,6 @@ are pinned in `package.lock`.
 
 ## Known limits
 
-- Compression codecs (Snappy, Gzip, Zstd) are not decoded yet.
-- Dictionary-encoded and V2 data pages are not decoded yet.
-- Nested Arrow types (list, struct, dictionary) are not written yet.
+- Nested Arrow types (list, struct, dictionary) are not written or read yet.
+- The writer emits PLAIN V1 pages only (optionally Snappy-compressed).
+- Parquet level encodings other than RLE/bit-packed are not decoded.

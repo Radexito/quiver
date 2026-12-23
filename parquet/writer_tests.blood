@@ -42,16 +42,16 @@ test "parquet writer round-trips numeric and text columns" {
     assert meta.leaves[2].phys_type == .Double
     assert meta.leaves[3].phys_type == .ByteArray
 
-    let s0: parquet.SumResult = parquet.sum_column_slice(bytes, meta.clone(), 0)?
+    let s0: parquet.SumResult = parquet.sum_column_slice(bytes, meta, 0)?
     assert s0.count == 2
     assert s0.nulls == 1
     assert s0.sum.lo == 0xffff_ffff_ffff_fffe
-    let s1: parquet.SumResult = parquet.sum_column_slice(bytes, meta.clone(), 1)?
+    let s1: parquet.SumResult = parquet.sum_column_slice(bytes, meta, 1)?
     assert s1.count == 3
     assert s1.nulls == 0
     assert s1.sum.lo == 60
 
-    let st2: parquet.ColStatsResult = parquet.stats_column_slice(bytes, meta.clone(), 2)?
+    let st2: parquet.ColStatsResult = parquet.stats_column_slice(bytes, meta, 2)?
     assert st2.count == 2
     assert st2.nulls == 1
     assert st2.has_float

@@ -1,5 +1,22 @@
 namespace quiver.parquet
 
+/// Page compression codecs Quiver can write.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Uncompressed
+    Snappy
+}
+
+/// Writer settings.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub compression: Compression = .Uncompressed
+}
+
+pub fn Options.default() -> Options {
+    Options { compression: .Uncompressed }
+}
+
 /// One flat leaf column: its name and Parquet physical mapping.
 struct ColumnSpec {
     name: str
@@ -100,6 +117,15 @@ priv fn plan_columns(schema: arrow.Schema) -> Vec<ColumnSpec> fails { quiver.Err
 /// Encode one Arrow record batch as a Parquet file (flat columns, PLAIN values,
 /// uncompressed V1 data pages, one row group per batch).
 pub fn encode(schema: arrow.Schema, batches: [arrow.RecordBatch]) -> Vec<u8> fails { quiver.Error } {
+    encode_with(schema, batches, Options.default())?
+}
+
+/// Encode with explicit writer options.
+pub fn encode_with(
+    schema: arrow.Schema,
+    batches: [arrow.RecordBatch],
+    options: Options,
+) -> Vec<u8> fails { quiver.Error } {
     let specs: Vec<ColumnSpec> = plan_columns(schema)?
     let ncols: u64 = specs.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
@@ -113,7 +139,7 @@ pub fn encode(schema: arrow.Schema, batches: [arrow.RecordBatch]) -> Vec<u8> fai
         if b.num_rows() == 0 {
             continue
         }
-        row_groups.push(move encode_row_group(b, specs.view_of(), mut out)?)
+        row_groups.push(move encode_row_group(b, specs.view_of(), options, mut out)?)
         num_rows += b.num_rows()
     }
     let footer: std.bytes.Bytes = encode_footer(specs.view_of(), num_rows, row_groups)
@@ -132,6 +158,7 @@ pub fn encode_table(t: quiver.Table) -> Vec<u8> fails { quiver.Error } {
 priv fn encode_row_group(
     batch: arrow.RecordBatch,
     specs: [ColumnSpec],
+    options: Options,
     mut out: std.bytes.Bytes,
 ) -> std.bytes.Bytes fails { quiver.Error } {
     let chunks: Vec<std.bytes.Bytes> = Vec.with_capacity(specs.len())
@@ -140,19 +167,22 @@ priv fn encode_row_group(
         let arr: view arrow.Array = batch.column(c)
         let page_start: u64 = out.len()
         let body: std.bytes.Bytes = encode_page_body(arr, specs[c])?
+        let compressed: Vec<u8> = compress_page(body.view_of(), options.compression)?
         let header: std.bytes.Bytes = encode_data_page_header(
             batch.num_rows().to_i32(),
             body.len().to_i32(),
+            compressed.len().to_i32(),
         )
         out.push_bytes(header.view_of())
-        out.push_bytes(body.view_of())
-        let chunk_len: u64 = header.len() + body.len()
-        total_uncompressed += chunk_len.to_i64()
+        out.push_bytes(compressed)
+        let chunk_len: u64 = header.len() + compressed.len()
+        total_uncompressed += body.len().to_i64()
         chunks.push(move encode_column_chunk(
             specs[c],
             batch.num_rows(),
             page_start,
             chunk_len,
+            options.compression,
         ))
     }
     let rg = CompactWriter.new()
@@ -161,6 +191,29 @@ priv fn encode_row_group(
     rg.i64_field(3, batch.num_rows().to_i64())
     rg.stop()
     rg.into_bytes()
+}
+
+/// Compress one V1 page body.
+priv fn compress_page(body: [u8], compression: Compression) -> Vec<u8> fails { quiver.Error } {
+    if compression == .Uncompressed {
+        return std.slice.to_vec(body)
+    }
+    if compression == .Snappy {
+        return try {
+            snappy.compress(body)?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+    }
+    fail .UnsupportedCodec
+}
+
+/// Parquet `CompressionCodec` thrift code for a writer codec.
+priv fn compression_code(compression: Compression) -> i32 {
+    match compression {
+        .Uncompressed => 0,
+        .Snappy => 1,
+    }
 }
 
 /// The page body: optional definition levels, then PLAIN values.
@@ -283,7 +336,7 @@ priv fn encode_plain_binary(a: arrow.BinaryArray, mut out: std.bytes.Bytes) fail
 }
 
 /// Thrift `PageHeader` for one V1 data page.
-priv fn encode_data_page_header(num_values: i32, body_len: i32) -> std.bytes.Bytes {
+priv fn encode_data_page_header(num_values: i32, uncompressed_len: i32, compressed_len: i32) -> std.bytes.Bytes {
     let dph = CompactWriter.new()
     dph.i32_field(1, num_values)
     dph.i32_field(2, encoding_code(.Plain))
@@ -292,8 +345,8 @@ priv fn encode_data_page_header(num_values: i32, body_len: i32) -> std.bytes.Byt
     dph.stop()
     let ph = CompactWriter.new()
     ph.i32_field(1, 0)
-    ph.i32_field(2, body_len)
-    ph.i32_field(3, body_len)
+    ph.i32_field(2, uncompressed_len)
+    ph.i32_field(3, compressed_len)
     ph.struct_field(5, dph.into_bytes())
     ph.stop()
     ph.into_bytes()
@@ -305,12 +358,13 @@ priv fn encode_column_chunk(
     num_rows: u64,
     page_start: u64,
     chunk_len: u64,
+    compression: Compression,
 ) -> std.bytes.Bytes {
     let cm = CompactWriter.new()
     cm.i32_field(1, physical_code(spec.phys_type))
     cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
     cm.str_list_field(3, [spec.name.clone()])
-    cm.i32_field(4, 0)
+    cm.i32_field(4, compression_code(compression))
     cm.i64_field(5, num_rows.to_i64())
     cm.i64_field(6, chunk_len.to_i64())
     cm.i64_field(7, chunk_len.to_i64())

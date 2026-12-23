@@ -1,7 +1,7 @@
 namespace quiver
 
 /// Write the demo table to `path`.
-pub fn write_demo(path: str) -> u8 needs { std.sys.Fs } {
+pub fn write_demo(path: str, compression: parquet.Compression) -> u8 needs { std.sys.Fs } {
     try {
         let schema: arrow.Schema = arrow.Schema.new([
             arrow.Field.new("id", .Int64, false),
@@ -63,7 +63,7 @@ pub fn write_demo(path: str) -> u8 needs { std.sys.Fs } {
             [ids2.finish(), scores2.finish(), names2.finish(), active2.finish(), ratio2.finish(), counts2.finish()],
         )?
 
-        let bytes: Vec<u8> = parquet.encode(schema, [batch1, batch2])?
+        let bytes: Vec<u8> = parquet.encode_with(schema, [batch1, batch2], parquet.Options { compression })?
         std.sys.Fs.write(path, bytes)?
         0
     } catch {
@@ -95,7 +95,12 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() >= 2 && args[0] == "write" {
-            write_demo(args[1])
+            let compression: parquet.Compression = if args.len() >= 3 && args[2] == "snappy" {
+                .Snappy
+            } else {
+                .Uncompressed
+            }
+            write_demo(args[1], compression)
         } else if args.len() >= 3 && args[0] == "convert" {
             convert(args[1], args[2])
         } else {
