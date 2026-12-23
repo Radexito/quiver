@@ -6,16 +6,16 @@ Run with `.tools/blood/blood bench --samples 10`.
 | Benchmark | median | min |
 |---|---|---|
 | `bench_encode_flat` (20k rows, i64/f64/str/bool) | 0.83 ms | 0.60 ms |
-| `bench_decode_flat` (same data) | 0.34 ms | 0.30 ms |
+| `bench_decode_flat` (same data) | 0.21 ms | 0.19 ms |
 | `bench_encode_nested` (20k rows, `List<Int64>` x3) | 0.80 ms | 0.67 ms |
 | `bench_encode_struct` (20k rows, struct i64/f64/str) | 0.81 ms | 0.73 ms |
-| `bench_decode_flat_nulls` (50% nulls, mixed) | 0.27 ms | 0.16 ms |
-| `bench_decode_list_nulls` (null/empty lists, null elements) | 0.47 ms | 0.40 ms |
+| `bench_decode_flat_nulls` (50% nulls, mixed) | 0.24 ms | 0.20 ms |
+| `bench_decode_list_nulls` (null/empty lists, null elements) | 0.46 ms | 0.43 ms |
 | `bench_encode_flat_nulls` | 0.78 ms | 0.74 ms |
 | `bench_encode_list_nulls` | 0.35 ms | 0.32 ms |
-| `bench_decode_binary_heavy` (long strings, 20% nulls) | 0.22 ms | 0.16 ms |
+| `bench_decode_binary_heavy` (long strings, 20% nulls) | 0.11 ms | 0.10 ms |
 | `bench_encode_binary_heavy` | 0.37 ms | 0.34 ms |
-| `bench_decode_nested` (same data) | 0.64 ms | 0.60 ms |
+| `bench_decode_nested` (same data) | 0.40 ms | 0.37 ms |
 
 Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
 moving leaf buffers, 0.70 / 0.86 after range-or-list selections, and
@@ -26,8 +26,10 @@ Decode medians move with machine load (0.30 to 0.52 ms across runs); the
 numbers above are one run, the minimum is the steadier figure. The bench suite
 also covers null-heavy flat data, lists with null/empty entries and null
 elements, struct columns, and long binary/string columns. Byte-array decode
-tracks memory bandwidth: tightening its bounds checks left the time flat at
-about 0.16 ms for 20k long strings. A direct
+tracks memory bandwidth: tightening its bounds checks left the time flat, but
+removing the per-page payload copy (V1 pages are now read in place) cut flat
+decode heap from 1.18 to 0.70 MB and binary decode from 4.15 to 2.16 MB, bringing
+flat decode to pyarrow's ~0.2 ms. A direct
 top-level leaf path (no index selection or plan walk, null bitmap only when
 needed, no stored definition levels) brought flat decode to 41 allocations and
 1.18 MB heap per iteration, from 65 and 1.43 MB.

@@ -77,7 +77,16 @@ priv fn decode_entries(
         if nvals == 0 || nvals > total_values - seen {
             fail .InvalidPage
         }
-        let payload: std.bytes.Bytes = if is_v2 {
+        // Levels: V1 levels sit inside the page body (compressed with it);
+        // V2 levels are always uncompressed at the front of the body.
+        let v1_owned: std.bytes.Bytes = if !is_v2 && codec != .Uncompressed {
+            decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
+        } else {
+            std.bytes.Bytes.new()
+        }
+        let raw: [u8] = if !is_v2 && codec != .Uncompressed { v1_owned.view_of() } else { body }
+        let voff: u64 = 0
+        if is_v2 {
             if ph.rep_levels_byte_length < 0 || ph.def_levels_byte_length < 0 {
                 fail .UnsupportedSchema
             }
@@ -94,59 +103,63 @@ priv fn decode_entries(
             if max_def_u > 0 {
                 decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut level_scratch)?
             }
-            let vals_raw: [u8] = body[rl + dl..]
-            let vals_uncomp: u64 = ph.uncompressed_page_size.to_u64() - rl - dl
-            if ph.is_compressed && codec != .Uncompressed {
-                decompress_page(codec, vals_raw, vals_uncomp)?
-            } else {
-                if vals_raw.len() != vals_uncomp {
-                    fail .InvalidPage
-                }
-                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals_uncomp)
-                out.push_bytes(vals_raw)
-                move out
-            }
         } else {
-            let raw: std.bytes.Bytes = decompress_page(codec, body, ph.uncompressed_page_size.to_u64())?
-            let page: [u8] = raw.view_of()
-            let voff: u64 = 0
             if max_rep_u > 0 {
                 if ph.rep_level_encoding == 4 {
-                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_rep_u), nvals, mut reps)?
+                    let used: u64 = decode_legacy_bitpacked(raw[voff..], bit_width(max_rep_u), nvals, mut reps)?
                     voff += used
                 } else {
-                    if page.len() < 4 {
+                    if raw.len() < 4 {
                         fail .Truncated
                     }
-                    let rlen: u64 = std.bytes.load_u32_le(page, 0).to_u64()
-                    if rlen > page.len() - 4 {
+                    let rlen: u64 = std.bytes.load_u32_le(raw, 0).to_u64()
+                    if rlen > raw.len() - 4 {
                         fail .Truncated
                     }
-                    decode_rle_hybrid(page[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
+                    decode_rle_hybrid(raw[4..4 + rlen], bit_width(max_rep_u), nvals, mut reps)?
                     voff = 4 + rlen
                 }
             }
             if max_def_u > 0 {
                 if ph.def_level_encoding == 4 {
-                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_def_u), nvals, mut level_scratch)?
+                    let used: u64 = decode_legacy_bitpacked(raw[voff..], bit_width(max_def_u), nvals, mut level_scratch)?
                     voff += used
                 } else {
-                    if voff > page.len() || page.len() - voff < 4 {
+                    if voff > raw.len() || raw.len() - voff < 4 {
                         fail .Truncated
                     }
-                    let dlen: u64 = std.bytes.load_u32_le(page, voff).to_u64()
+                    let dlen: u64 = std.bytes.load_u32_le(raw, voff).to_u64()
                     voff += 4
-                    if dlen > page.len() - voff {
+                    if dlen > raw.len() - voff {
                         fail .Truncated
                     }
-                    decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut level_scratch)?
+                    decode_rle_hybrid(raw[voff..voff + dlen], bit_width(max_def_u), nvals, mut level_scratch)?
                     voff += dlen
                 }
             }
-            raw.consume(voff)
-            move raw
         }
-        let page: [u8] = payload.view_of()
+        let v2_owned: std.bytes.Bytes = if is_v2 && ph.is_compressed && codec != .Uncompressed {
+            let rl: u64 = ph.rep_levels_byte_length.to_u64()
+            let dl: u64 = ph.def_levels_byte_length.to_u64()
+            decompress_page(codec, body[rl + dl..], ph.uncompressed_page_size.to_u64() - rl - dl)?
+        } else {
+            std.bytes.Bytes.new()
+        }
+        let page: [u8] = if is_v2 {
+            if ph.is_compressed && codec != .Uncompressed {
+                v2_owned.view_of()
+            } else {
+                let rl: u64 = ph.rep_levels_byte_length.to_u64()
+                let dl: u64 = ph.def_levels_byte_length.to_u64()
+                let vals_raw: [u8] = body[rl + dl..]
+                if vals_raw.len() != ph.uncompressed_page_size.to_u64() - rl - dl {
+                    fail .InvalidPage
+                }
+                vals_raw
+            }
+        } else {
+            raw[voff..]
+        }
         let page_nulls: u64 = 0
         if keep_defs {
             for i in 0..nvals {
