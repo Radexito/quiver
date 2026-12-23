@@ -6,18 +6,21 @@ Run with `.tools/blood/blood bench --samples 10`.
 | Benchmark | median | min |
 |---|---|---|
 | `bench_encode_flat` (20k rows, i64/f64/str/bool) | 0.83 ms | 0.60 ms |
-| `bench_decode_flat` (same data) | 0.51 ms | 0.40 ms |
+| `bench_decode_flat` (same data) | 0.34 ms | 0.30 ms |
 | `bench_encode_nested` (20k rows, `List<Int64>` x3) | 0.80 ms | 0.67 ms |
 | `bench_encode_struct` (20k rows, struct i64/f64/str) | 0.81 ms | 0.73 ms |
-| `bench_decode_nested` (same data) | 0.58 ms | 0.53 ms |
+| `bench_decode_nested` (same data) | 0.64 ms | 0.60 ms |
 
 Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
 moving leaf buffers, 0.70 / 0.86 after range-or-list selections, and
 0.33 / 0.42 after removing the V1 tail copy and preallocating level and value
 buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
 
-Decode medians move with machine load (0.33 to 0.52 ms across runs); the
-numbers above are one run, the minimum is the steadier figure.
+Decode medians move with machine load (0.30 to 0.52 ms across runs); the
+numbers above are one run, the minimum is the steadier figure. A direct
+top-level leaf path (no index selection or plan walk, null bitmap only when
+needed, no stored definition levels) brought flat decode to 41 allocations and
+1.18 MB heap per iteration, from 65 and 1.43 MB.
 
 Encode improved a lot: a bulk-append fast path for flat primitive leaves (no
 per-row dispatch, whole value spans copied at once) took `bench_encode_flat`

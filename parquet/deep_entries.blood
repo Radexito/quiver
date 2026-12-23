@@ -8,7 +8,9 @@ fn LeafData.empty() -> LeafData {
         values: std.bytes.Bytes.new(),
         offsets: std.bytes.Bytes.new(),
         bool_values: std.bytes.Bytes.new(),
+        validity: std.bytes.Bytes.new(),
         entries: 0,
+        null_count: 0,
     }
 }
 
@@ -18,13 +20,19 @@ priv fn decode_entries(
     total_values: u64,
     plan: LeafPlan,
     codec: parquet.CompressionCodec,
+    mut level_scratch: Vec<u32>,
 ) -> LeafData fails { quiver.Error } {
+    let keep_defs: bool = !plan.direct
     let pt: parquet.PhysicalType = plan.phys_type
     let max_def: u32 = plan.max_def.to_u32()
     let max_def_u: u64 = plan.max_def
     let max_rep_u: u64 = plan.max_rep
     let reps: Vec<u32> = Vec.with_capacity(if max_rep_u > 0 { total_values } else { 0 })
-    let defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 { total_values } else { 0 })
+    let stored_defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 && keep_defs { total_values } else { 0 })
+    level_scratch.clear()
+    level_scratch.reserve(total_values)
+    let scratch_defs: Vec<u32> = Vec.with_capacity(if max_def_u > 0 && !keep_defs { 1024 } else { 0 })
+    let validity: BitSink = BitSink.with_capacity(if max_def_u > 0 && !keep_defs { (total_values + 7) / 8 } else { 0 })
     let codes: Vec<u32> = []
     let width: u64 = value_width(pt, plan.type_length)
     let values: std.bytes.Bytes = if pt == .Boolean {
@@ -45,6 +53,7 @@ priv fn decode_entries(
     let has_dict: bool = false
     let seen: u64 = 0
     let pos: u64 = 0
+    let null_count: u64 = 0
     while seen < total_values {
         let (ph, body_off) = parse_page_header(chunk, pos)?
         let comp: u64 = ph.compressed_page_size.to_u64()
@@ -83,7 +92,7 @@ priv fn decode_entries(
                 fail .InvalidPage
             }
             if max_def_u > 0 {
-                decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut defs)?
+                decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut level_scratch)?
             }
             let vals_raw: [u8] = body[rl + dl..]
             let vals_uncomp: u64 = ph.uncompressed_page_size.to_u64() - rl - dl
@@ -119,7 +128,7 @@ priv fn decode_entries(
             }
             if max_def_u > 0 {
                 if ph.def_level_encoding == 4 {
-                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_def_u), nvals, mut defs)?
+                    let used: u64 = decode_legacy_bitpacked(page[voff..], bit_width(max_def_u), nvals, mut level_scratch)?
                     voff += used
                 } else {
                     if voff > page.len() || page.len() - voff < 4 {
@@ -130,7 +139,7 @@ priv fn decode_entries(
                     if dlen > page.len() - voff {
                         fail .Truncated
                     }
-                    decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut defs)?
+                    decode_rle_hybrid(page[voff..voff + dlen], bit_width(max_def_u), nvals, mut level_scratch)?
                     voff += dlen
                 }
             }
@@ -140,9 +149,19 @@ priv fn decode_entries(
         let page: [u8] = payload.view_of()
         let page_nulls: u64 = 0
         for i in 0..nvals {
-            let valid: bool = max_def == 0 || defs[i] == max_def
+            let valid: bool = max_def == 0 || level_scratch[i] == max_def
             if !valid {
                 page_nulls += 1
+            }
+        }
+        null_count += page_nulls
+        if keep_defs {
+            for d in level_scratch {
+                stored_defs.push(d)
+            }
+        } else {
+            for d in level_scratch {
+                validity.push(d == max_def)
             }
         }
         if is_v2 && ph.num_nulls.to_u64() != page_nulls {
@@ -160,7 +179,7 @@ priv fn decode_entries(
             decode_rle_hybrid(page[4..4 + rle_len], 1, nvals - page_nulls, mut codes)?
             let k: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     bool_bits.push(codes[k] == 1)
                     k += 1
@@ -181,7 +200,7 @@ priv fn decode_entries(
                 dict_values.view_of(),
                 dict_offsets,
                 dict_len,
-                defs,
+                level_scratch,
                 max_def,
                 nvals,
                 mut values,
@@ -193,7 +212,7 @@ priv fn decode_entries(
             let _ = decode_delta_i64(page, nvals - page_nulls, mut deltas)?
             let vi: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     if pt == .Int32 {
                         values.push_u32_le(deltas[vi].to_u32())
@@ -214,7 +233,7 @@ priv fn decode_entries(
             decode_delta_length_byte_array(page, nvals - page_nulls, mut tmp_values, mut tmp_offsets)?
             let vi: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     let s: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), vi * 4).to_u64()
                     let t: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), (vi + 1) * 4).to_u64()
@@ -230,7 +249,7 @@ priv fn decode_entries(
             decode_delta_byte_array(page, nvals - page_nulls, mut tmp_values, mut tmp_offsets)?
             let vi: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     let s: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), vi * 4).to_u64()
                     let t: u64 = std.bytes.load_u32_le(tmp_offsets.view_of(), (vi + 1) * 4).to_u64()
@@ -246,7 +265,7 @@ priv fn decode_entries(
             let raw_bytes: [u8] = raw.view_of()
             let vi: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     values.push_bytes(raw_bytes[vi * width..vi * width + width])
                     vi += 1
@@ -261,7 +280,7 @@ priv fn decode_entries(
         } else if pt == .Boolean {
             let k: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     bool_bits.push(get_bit(page, k))
                     k += 1
@@ -279,7 +298,7 @@ priv fn decode_entries(
             } else {
                 let vpos: u64 = 0
                 for i in 0..nvals {
-                    let valid: bool = defs[i] == max_def
+                    let valid: bool = level_scratch[i] == max_def
                     if valid {
                         if vpos > page.len() || page.len() - vpos < 4 {
                             fail .Truncated
@@ -301,7 +320,7 @@ priv fn decode_entries(
             } else {
                 let vpos: u64 = 0
                 for i in 0..nvals {
-                    let valid: bool = defs[i] == max_def
+                    let valid: bool = level_scratch[i] == max_def
                     if valid {
                         if vpos > page.len() || page.len() - vpos < 8 {
                             fail .Truncated
@@ -316,7 +335,7 @@ priv fn decode_entries(
         } else if pt == .ByteArray {
             let vpos: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     if vpos > page.len() || page.len() - vpos < 4 {
                         fail .Truncated
@@ -334,7 +353,7 @@ priv fn decode_entries(
         } else if pt == .Int96 {
             let vpos: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     if vpos > page.len() || page.len() - vpos < 12 {
                         fail .Truncated
@@ -353,7 +372,7 @@ priv fn decode_entries(
             }
             let vpos: u64 = 0
             for i in 0..nvals {
-                let valid: bool = max_def == 0 || defs[i] == max_def
+                let valid: bool = max_def == 0 || level_scratch[i] == max_def
                 if valid {
                     if vpos > page.len() || page.len() - vpos < width {
                         fail .Truncated
@@ -374,10 +393,12 @@ priv fn decode_entries(
     let bool_values: std.bytes.Bytes = bool_bits.finish()
     LeafData {
         reps: move reps,
-        defs: move defs,
+        defs: move stored_defs,
         values: move values,
         offsets: move offsets,
         bool_values: move bool_values,
+        validity: validity.finish(),
         entries: total_values,
+        null_count: null_count,
     }
 }

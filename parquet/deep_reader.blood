@@ -252,6 +252,109 @@ priv fn slot_nulls(
     nulls_for(ld, ids, starts.view_of(), level)?
 }
 
+/// Whether a plan node is a primitive leaf.
+priv fn is_leaf_node(node: PlanNode) -> bool {
+    match node.kind {
+        .Leaf { .. } => true,
+        _ => false,
+    }
+}
+
+/// The physical type of a plan leaf.
+priv fn leaf_pt(node: PlanNode) -> parquet.PhysicalType fails { quiver.Error } {
+    match node.kind {
+        .Leaf { phys_type } => phys_type,
+        _ => fail .UnsupportedSchema,
+    }
+}
+
+/// Build a top-level leaf array straight from its decoded entries.
+///
+/// No index selection and no plan walk: buffers are used as they are, and the
+/// null bitmap is only built when the column actually has nulls.
+priv fn build_flat_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalType) -> arrow.Array fails { quiver.Error } {
+    let len: u64 = ld.entries
+    let nb: arrow.NullBuffer = if ld.null_count == 0 {
+        arrow.NullBuffer.none(len)
+    } else {
+        try {
+            arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(ld.validity.view_of()), 0, len)?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+    }
+    match pt {
+        .Boolean => {
+            let a: arrow.BooleanArray = try {
+                arrow.BooleanArray.from_parts(arrow.Buffer.from_bytes(move ld.bool_values), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Boolean(a)
+        },
+        .Int32 | .Int64 | .Float | .Double => {
+            let dt: arrow.DataType = match pt {
+                .Int32 | .Int64 => node.field.data_type.clone(),
+                .Float => .Float32,
+                _ => .Float64,
+            }
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move ld.values), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .ByteArray => {
+            let kind: arrow.BinaryKind = match node.field.data_type { .Utf8 => .Utf8, _ => .Binary }
+            let a: arrow.BinaryArray = try {
+                arrow.BinaryArray.from_parts(
+                    kind,
+                    arrow.Buffer.from_bytes(move ld.offsets),
+                    arrow.Buffer.from_bytes(move ld.values),
+                    nb,
+                    0,
+                    len,
+                )?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Binary(a)
+        },
+        .Int96 => {
+            let src: [u8] = ld.values.view_of()
+            let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 8)
+            for e in 0..len {
+                let at: u64 = e * 12
+                let nanos_of_day: i64 = std.bytes.load_i64_le(src, at)
+                let julian: i32 = std.bytes.load_i32_le(src, at + 8)
+                let days: i64 = julian.to_i64() - 2_440_588
+                let v: i64 = days.wrapping_mul(86_400_000_000_000).wrapping_add(nanos_of_day)
+                vals.push_u64_le(v.to_u64())
+            }
+            let dt: arrow.DataType = .Timestamp { unit: .Nanosecond, timezone: .None }
+            let a: arrow.PrimitiveArray = try {
+                arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_bytes(move vals), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Primitive(a)
+        },
+        .FixedLenByteArray => {
+            let width: u64 = match node.field.data_type {
+                .FixedSizeBinary { byte_width } => byte_width.to_u64(),
+                _ => fail .UnsupportedType,
+            };
+            let a: arrow.FixedSizeBinaryArray = try {
+                arrow.FixedSizeBinaryArray.from_parts(width.to_i32(), arrow.Buffer.from_bytes(move ld.values), nb, 0, len)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.FixedSizeBinary(a)
+        },
+    }
+}
+
 /// Rebuild one node's Arrow array for `slots` parent slots.
 ///
 /// Leaves are consumed in order as they are reached, so their buffers can be
@@ -364,6 +467,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
         }
         let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
         let all: Vec<IndexSel> = Vec.with_capacity(leaf_plans.len())
+        let level_scratch: Vec<u32> = []
         for c in 0..leaf_plans.len() {
             let cm: ColumnMeta = meta.row_groups[rg].columns[c]
             let start_i: i64 = match cm.dictionary_page_offset {
@@ -382,7 +486,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
             if total_values > MAX_CHUNK_VALUES {
                 fail .InvalidPage
             }
-            let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec)?
+            let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec, mut level_scratch)?
             let sel: IndexSel = IndexSel.identity(ld.entries)
             all.push(move sel)
             leaves.push(move ld)
@@ -391,7 +495,12 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
         for i in 0..nodes.len() {
             let off: u64 = nodes[i].leaf_start
             let cnt: u64 = nodes[i].leaf_count
-            cols.push(move assemble_node(nodes[i], mut leaves, all[off..off + cnt], nrows, 0)?)
+            if is_leaf_node(nodes[i]) {
+                let ld: LeafData = std.mem.replace(mut leaves[off], LeafData.empty())
+                cols.push(move build_flat_leaf(nodes[i], move ld, leaf_pt(nodes[i])?)?)
+            } else {
+                cols.push(move assemble_node(nodes[i], mut leaves, all[off..off + cnt], nrows, 0)?)
+            }
         }
         let batch: arrow.RecordBatch = try {
             arrow.RecordBatch.new(schema.clone(), cols)?
