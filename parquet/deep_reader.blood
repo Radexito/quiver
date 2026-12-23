@@ -1,20 +1,36 @@
 namespace quiver.parquet
 
-/// Whether `ids` is exactly `0..ids.len()`, so buffers can be reused as-is.
-priv fn is_identity(ids: [u64]) -> bool {
-    for i in 0..ids.len() {
-        if ids[i] != i {
-            return false
-        }
-    }
-    true
+/// A selection of entries: either the identity range `0..range_end` or an explicit list.
+struct IndexSel {
+    priv range_end: u64
+    priv list: Vec<u64>
+}
+
+fn IndexSel.identity(len: u64) -> IndexSel {
+    IndexSel { range_end: len, list: [] }
+}
+
+fn IndexSel.from_list(move xs: Vec<u64>) -> IndexSel {
+    IndexSel { range_end: 0, list: move xs }
+}
+
+fn IndexSel.len(s: IndexSel) -> u64 {
+    if s.list.is_empty() { s.range_end } else { s.list.len() }
+}
+
+fn IndexSel.at(s: IndexSel, pos: u64) -> u64 {
+    if s.list.is_empty() { pos } else { s.list[pos] }
+}
+
+fn IndexSel.is_identity(s: IndexSel) -> bool {
+    s.list.is_empty()
 }
 
 /// Positions in `ids` where a parent slot starts.
-priv fn slot_starts_ids(ids: [u64], reps: [u32], parent_depth: u64) -> Vec<u64> {
+priv fn slot_starts(ids: IndexSel, reps: [u32], parent_depth: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for pos in 0..ids.len() {
-        if pos == 0 || reps.is_empty() || reps[ids[pos]].to_u64() <= parent_depth {
+        if pos == 0 || reps.is_empty() || reps[ids.at(pos)].to_u64() <= parent_depth {
             out.push(pos)
         }
     }
@@ -22,14 +38,14 @@ priv fn slot_starts_ids(ids: [u64], reps: [u32], parent_depth: u64) -> Vec<u64> 
 }
 
 /// Null buffer for `slots`, present when a definition level reaches `present`.
-priv fn nulls_for(ld: LeafData, ids: [u64], starts: [u64], present: u64) -> arrow.NullBuffer fails { quiver.Error } {
+priv fn nulls_for(ld: LeafData, ids: IndexSel, starts: [u64], present: u64) -> arrow.NullBuffer fails { quiver.Error } {
     if present == 0 {
         return arrow.NullBuffer.none(starts.len())
     }
     let sink = BitSink.new()
     let nulls: u64 = 0
     for s in starts {
-        let ok: bool = ld.defs[ids[s]].to_u64() >= present
+        let ok: bool = ld.defs[ids.at(s)].to_u64() >= present
         sink.push(ok)
         if !ok {
             nulls += 1
@@ -46,12 +62,16 @@ priv fn nulls_for(ld: LeafData, ids: [u64], starts: [u64], present: u64) -> arro
 }
 
 /// Build a primitive array from selected entries.
-priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalType, ids: [u64]) -> arrow.Array fails { quiver.Error } {
+priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalType, ids: IndexSel) -> arrow.Array fails { quiver.Error } {
     let len: u64 = ids.len()
     let sink = BitSink.new()
     let nulls: u64 = 0
-    for e in ids {
-        let ok: bool = if node.def_level == 0 { true } else { ld.defs[e].to_u64() >= node.def_level }
+    for pos in 0..ids.len() {
+        let ok: bool = if node.def_level == 0 {
+            true
+        } else {
+            ld.defs[ids.at(pos)].to_u64() >= node.def_level
+        }
         sink.push(ok)
         if !ok {
             nulls += 1
@@ -66,15 +86,15 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
             _ => fail .InvalidPage,
         }
     }
-    let identity: bool = ids.len() == ld.entries && is_identity(ids)
+    let identity: bool = ids.is_identity() && len == ld.entries
     match pt {
         .Boolean => {
             let buf: arrow.Buffer = if identity {
                 arrow.Buffer.from_bytes(move ld.bool_values)
             } else {
                 let bits = BitSink.new()
-                for e in ids {
-                    bits.push(get_bit(ld.bool_values.view_of(), e))
+                for pos in 0..ids.len() {
+                    bits.push(get_bit(ld.bool_values.view_of(), ids.at(pos)))
                 }
                 arrow.Buffer.from_bytes(bits.finish())
             }
@@ -92,7 +112,8 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
             } else {
                 let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * width)
                 let src: [u8] = ld.values.view_of()
-                for e in ids {
+                for pos in 0..ids.len() {
+                    let e: u64 = ids.at(pos)
                     vals.push_bytes(src[e * width..e * width + width])
                 }
                 arrow.Buffer.from_bytes(move vals)
@@ -119,13 +140,14 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
                 let src: [u8] = ld.values.view_of()
                 let offs: [u8] = ld.offsets.view_of()
-                for e in ids {
-                    let s: u64 = std.bytes.load_u32_le(offs, e * 4).to_u64()
-                    let t: u64 = std.bytes.load_u32_le(offs, (e + 1) * 4).to_u64()
-                    if s > t || t > src.len() {
+                for pos in 0..ids.len() {
+                    let e: u64 = ids.at(pos)
+                    let a: u64 = std.bytes.load_u32_le(offs, e * 4).to_u64()
+                    let b: u64 = std.bytes.load_u32_le(offs, (e + 1) * 4).to_u64()
+                    if a > b || b > src.len() {
                         fail .InvalidPage
                     }
-                    out.push_bytes(src[s..t])
+                    out.push_bytes(src[a..b])
                     off.push_u32_le(out.len().to_u32())
                 }
                 move out
@@ -141,7 +163,8 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
         .Int96 => {
             let src: [u8] = ld.values.view_of()
             let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 8)
-            for e in ids {
+            for pos in 0..ids.len() {
+                let e: u64 = ids.at(pos)
                 let at: u64 = e * 12
                 let nanos_of_day: i64 = std.bytes.load_i64_le(src, at)
                 let julian: i32 = std.bytes.load_i32_le(src, at + 8)
@@ -164,7 +187,8 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
             }
             let src: [u8] = ld.values.view_of()
             let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * width)
-            for e in ids {
+            for pos in 0..ids.len() {
+                let e: u64 = ids.at(pos)
                 raw.push_bytes(src[e * width..e * width + width])
             }
             let a: arrow.FixedSizeBinaryArray = try {
@@ -178,12 +202,29 @@ priv fn assemble_leaf(node: PlanNode, move ld: LeafData, pt: parquet.PhysicalTyp
 }
 
 /// Drop empty/null list markers before descending into list elements.
-priv fn filter_elements(ids: Vec<u64>, ld: LeafData, parent_depth: u64, d: u64, level: u64) -> Vec<u64> {
-    let kept: Vec<u64> = []
-    let starts: Vec<u64> = slot_starts_ids(ids.view_of(), ld.reps.view_of(), parent_depth)
+priv fn filter_elements(move ids: IndexSel, ld: LeafData, parent_depth: u64, d: u64, level: u64) -> IndexSel {
+    let starts: Vec<u64> = slot_starts(ids, ld.reps.view_of(), parent_depth)
     let next: u64 = 0
+    let has_marker: bool = for pos in 0..ids.len() {
+        let i: u64 = ids.at(pos)
+        let is_start: bool = next < starts.len() && starts[next] == pos
+        if is_start {
+            next += 1
+        }
+        let starts_elem: bool = is_start || ld.reps[i].to_u64() == d
+        if starts_elem && ld.defs[i].to_u64() < level + 1 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_marker {
+        return ids
+    }
+    let kept: Vec<u64> = []
+    next = 0
     for pos in 0..ids.len() {
-        let i: u64 = ids[pos]
+        let i: u64 = ids.at(pos)
         let is_start: bool = next < starts.len() && starts[next] == pos
         if is_start {
             next += 1
@@ -193,18 +234,18 @@ priv fn filter_elements(ids: Vec<u64>, ld: LeafData, parent_depth: u64, d: u64, 
             kept.push(i)
         }
     }
-    kept
+    IndexSel.from_list(move kept)
 }
 
 /// Null buffer for a node's slots, from the first leaf under it.
 priv fn slot_nulls(
     ld: LeafData,
-    ids: [u64],
+    ids: IndexSel,
     slots: u64,
     parent_depth: u64,
     level: u64,
 ) -> arrow.NullBuffer fails { quiver.Error } {
-    let starts: Vec<u64> = slot_starts_ids(ids, ld.reps.view_of(), parent_depth)
+    let starts: Vec<u64> = slot_starts(ids, ld.reps.view_of(), parent_depth)
     if starts.len() != slots {
         fail .UnsupportedSchema
     }
@@ -218,19 +259,19 @@ priv fn slot_nulls(
 priv fn assemble_node(
     node: PlanNode,
     mut leaves: [LeafData],
-    indices: [Vec<u64>],
+    indices: [IndexSel],
     slots: u64,
     parent_depth: u64,
 ) -> arrow.Array fails { quiver.Error } {
     match node.kind {
         .Leaf { phys_type } => {
             let ld: LeafData = std.mem.replace(mut leaves[node.leaf_start], LeafData.empty())
-            assemble_leaf(node, move ld, phys_type, indices[0].view_of())?
+            assemble_leaf(node, move ld, phys_type, indices[0])?
         },
         .Struct { children } => {
             let nulls: arrow.NullBuffer = slot_nulls(
                 leaves[node.leaf_start],
-                indices[0].view_of(),
+                indices[0],
                 slots,
                 parent_depth,
                 node.def_level,
@@ -256,8 +297,8 @@ priv fn assemble_node(
             let d: u64 = parent_depth + 1
             let (offsets, nulls, elems, child_indices) = {
                 let ld: LeafData = leaves[node.leaf_start]
-                let ids0: [u64] = indices[0].view_of()
-                let starts: Vec<u64> = slot_starts_ids(ids0, ld.reps.view_of(), parent_depth)
+                let ids0: IndexSel = indices[0]
+                let starts: Vec<u64> = slot_starts(ids0, ld.reps.view_of(), parent_depth)
                 if starts.len() != slots {
                     fail .ColumnCountMismatch
                 }
@@ -267,18 +308,18 @@ priv fn assemble_node(
                 for si in 0..starts.len() {
                     let from: u64 = starts[si]
                     let to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { ids0.len() }
-                    if ld.defs[ids0[from]].to_u64() >= node.def_level + 1 {
+                    if ld.defs[ids0.at(from)].to_u64() >= node.def_level + 1 {
                         elems += 1
                     }
                     for pos in from + 1..to {
-                        if ld.reps[ids0[pos]].to_u64() == d {
+                        if ld.reps[ids0.at(pos)].to_u64() == d {
                             elems += 1
                         }
                     }
                     offsets.push_u32_le(elems.to_u32())
                 }
                 let nulls: arrow.NullBuffer = nulls_for(ld, ids0, starts.view_of(), node.def_level)?
-                let child_indices: Vec<Vec<u64>> = Vec.with_capacity(indices.len())
+                let child_indices: Vec<IndexSel> = Vec.with_capacity(indices.len())
                 for k in 0..indices.len() {
                     let sub: LeafData = leaves[node.leaf_start + k]
                     child_indices.push(move filter_elements(indices[k].clone(), sub, parent_depth, d, node.def_level))
@@ -322,7 +363,7 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
             fail .ColumnCountMismatch
         }
         let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
-        let all: Vec<Vec<u64>> = Vec.with_capacity(leaf_plans.len())
+        let all: Vec<IndexSel> = Vec.with_capacity(leaf_plans.len())
         for c in 0..leaf_plans.len() {
             let cm: ColumnMeta = meta.row_groups[rg].columns[c]
             let start_i: i64 = match cm.dictionary_page_offset {
@@ -342,11 +383,8 @@ pub fn decode_file(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails {
                 fail .InvalidPage
             }
             let ld: LeafData = decode_entries(file[start..start + len], total_values, leaf_plans[c], cm.codec)?
-            let ids: Vec<u64> = Vec.with_capacity(ld.entries)
-            for i in 0..ld.entries {
-                ids.push(i)
-            }
-            all.push(move ids)
+            let sel: IndexSel = IndexSel.identity(ld.entries)
+            all.push(move sel)
             leaves.push(move ld)
         }
         let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())

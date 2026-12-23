@@ -6,13 +6,14 @@ Run with `.tools/blood/blood bench --samples 10`.
 | Benchmark | median | min |
 |---|---|---|
 | `bench_encode_flat` (20k rows, i64/f64/str/bool) | 7.07 ms | 2.69 ms |
-| `bench_decode_flat` (same data) | 0.92 ms | 0.85 ms |
+| `bench_decode_flat` (same data) | 0.70 ms | 0.62 ms |
 | `bench_encode_nested` (20k rows, `List<Int64>` x3) | 6.32 ms | 2.24 ms |
-| `bench_decode_nested` (same data) | 0.99 ms | 0.82 ms |
+| `bench_decode_nested` (same data) | 0.86 ms | 0.82 ms |
 
-Decode was 3.20 ms / 3.37 ms (flat / nested) before moving leaf buffers
-instead of copying them; encode is untouched and its numbers are noisy on this
-shared machine.
+Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 ms / 0.99 ms
+after moving leaf buffers instead of copying them, and 0.70 ms / 0.86 ms after
+replacing the per-leaf index lists with a range-or-list selection. Encode is
+untouched and its numbers are noisy on this shared machine.
 
 For context, pyarrow 27 (the C++ reference implementation) on the same machine
 reads the equivalent uncompressed PLAIN files in about 0.21 ms (flat) and
