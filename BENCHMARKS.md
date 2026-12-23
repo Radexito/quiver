@@ -7,7 +7,7 @@ Run with `.tools/blood/blood bench --samples 10`.
 |---|---|---|
 | `bench_encode_flat` (20k rows, i64/f64/str/bool) | 0.83 ms | 0.60 ms |
 | `bench_decode_flat` (same data) | 0.51 ms | 0.40 ms |
-| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 2.31 ms | 1.84 ms |
+| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 0.80 ms | 0.67 ms |
 | `bench_decode_nested` (same data) | 0.58 ms | 0.53 ms |
 
 Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
@@ -18,11 +18,11 @@ buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
 Decode medians move with machine load (0.33 to 0.52 ms across runs); the
 numbers above are one run, the minimum is the steadier figure.
 
-Encode improved a lot on flat data: a bulk-append fast path for flat primitive
-leaves (no per-row dispatch, whole value spans copied at once) took
-`bench_encode_flat` from 6.50 ms median / 2.06 ms min to 0.83 ms / 0.60 ms, with
-allocs 253 -> 165 and heap 5.20 -> 3.52 MB. Nested encode still uses the general
-per-slot path.
+Encode improved a lot: a bulk-append fast path for flat primitive leaves (no
+per-row dispatch, whole value spans copied at once) took `bench_encode_flat`
+from 6.50 ms median / 2.06 ms min to 0.80 ms / 0.63 ms, with allocs 253 -> 165
+and heap 5.20 -> 3.52 MB. A specialized list-of-primitive walk took
+`bench_encode_nested` from 2.31 ms / 1.84 ms to 0.80 ms / 0.67 ms.
 
 For context, pyarrow 27 (the C++ reference implementation) on the same machine
 reads the equivalent uncompressed PLAIN files in about 0.21 ms (flat) and

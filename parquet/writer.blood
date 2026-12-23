@@ -357,6 +357,12 @@ priv fn levels_for(schema: arrow.Schema, batch: arrow.RecordBatch, leaf_idx: u64
         let col: view arrow.Array = batch.column(c)
         match roots[c] {
             .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
+            .List { .. } => match col {
+                .List(l) => emit_list_primitive(l, roots[c], mut leaves)?,
+                _ => for row in 0..batch.num_rows() {
+                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
+                },
+            },
             _ => for row in 0..batch.num_rows() {
                 emit_array(col, row, roots[c], 0, 0, mut leaves)?
             },
@@ -425,6 +431,12 @@ priv fn encode_row_group(
         let col: view arrow.Array = batch.column(c)
         match roots[c] {
             .Leaf { .. } => emit_flat_leaf(col, roots[c], mut leaves)?,
+            .List { .. } => match col {
+                .List(l) => emit_list_primitive(l, roots[c], mut leaves)?,
+                _ => for row in 0..batch.num_rows() {
+                    emit_array(col, row, roots[c], 0, 0, mut leaves)?
+                },
+            },
             _ => for row in 0..batch.num_rows() {
                 emit_array(col, row, roots[c], 0, 0, mut leaves)?
             },
@@ -591,6 +603,70 @@ priv fn emit_flat_leaf(
         if valid {
             append_plain_value(arr, i, pt, mut leaves[leaf_id])?
         }
+    }
+}
+
+/// Leaf summary of a list's element node: (leaf id, element nullable, rep level, list nullable).
+priv fn list_item_leaf(node: Emit) -> Option<(u64, bool, u64, bool)> {
+    match node {
+        .List { item, nullable, rep_level } => match item.view() {
+            .Leaf { leaf_id, nullable: en, .. } => .Some((leaf_id, en, rep_level, nullable)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Fast path for a list whose element is a primitive leaf.
+///
+/// The element dispatch is hoisted out of the row loop; levels are pushed
+/// directly instead of going through the generic slot walker.
+priv fn emit_list_primitive(
+    l: arrow.ListArray,
+    node: Emit,
+    mut leaves: Vec<LeafWriter>,
+) fails { quiver.Error } {
+    let info = match list_item_leaf(node) {
+        .Some(x) => x,
+        .None => {
+            for row in 0..l.len() {
+                emit_list(l, row, node, 0, 0, mut leaves)?
+            }
+            return
+        },
+    }
+    let leaf_id: u64 = info.0
+    let elem_nullable: bool = info.1
+    let rep_level: u64 = info.2
+    let list_nullable: bool = info.3
+    let outer_def: u64 = if list_nullable { 1 } else { 0 }
+    let child: view arrow.Array = l.values()
+    match child {
+        .Primitive(a) => {
+            for row in 0..l.len() {
+                if list_nullable && !l.is_valid(row) {
+                    leaves[leaf_id].push_entry(0, 0)
+                    continue
+                }
+                let (start, end) = l.value_range(row)
+                if start == end {
+                    leaves[leaf_id].push_entry(0, outer_def)
+                    continue
+                }
+                for k in start..end {
+                    let rep: u64 = if k == start { 0 } else { rep_level }
+                    let valid: bool = a.is_valid(k)
+                    let def: u64 = outer_def + 1 + if valid && elem_nullable { 1 } else { 0 }
+                    leaves[leaf_id].push_entry(rep, def)
+                    if valid {
+                        push_primitive_value(a, k, mut leaves[leaf_id])?
+                    }
+                }
+            }
+        },
+        _ => for row in 0..l.len() {
+            emit_list(l, row, node, 0, 0, mut leaves)?
+        },
     }
 }
 
