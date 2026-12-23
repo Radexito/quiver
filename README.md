@@ -18,6 +18,10 @@ writes whole columns.
     strings, fixed-size binary, date32/date64, time, timestamp and duration.
   - Timestamps can be written as INT96 with
     `Options { int96_timestamps: true }`.
+  - Temporal logical types: DATE, TIME_MILLIS/MICROS/NANOS and
+    TIMESTAMP_MILLIS/MICROS/NANOS (converted type where one exists, plus
+    `LogicalType`). Date64 is written as DATE days, second-unit times are
+    scaled to milliseconds.
   - Nested `List` and `Struct` columns, with full repetition/definition
     levels (Dremel shredding).
   - Arrow `Dictionary` columns become Parquet dictionary pages with

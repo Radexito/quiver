@@ -77,8 +77,7 @@ priv fn assemble_leaf(node: PlanNode, ld: LeafData, pt: parquet.PhysicalType, id
                 vals.push_bytes(src[e * width..e * width + width])
             }
             let dt: arrow.DataType = match pt {
-                .Int32 => match node.field.data_type { .UInt32 => .UInt32, _ => .Int32 },
-                .Int64 => match node.field.data_type { .UInt64 => .UInt64, _ => .Int64 },
+                .Int32 | .Int64 => node.field.data_type.clone(),
                 .Float => .Float32,
                 _ => .Float64,
             }

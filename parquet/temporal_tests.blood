@@ -1,0 +1,77 @@
+namespace quiver.parquet
+
+test "parquet round-trips temporal logical types" {
+    let d32 = arrow.Int32Builder.new()
+    d32.append(0)
+    d32.append(19000)
+    d32.append(-1)
+    let t32 = arrow.Int32Builder.new()
+    t32.append(0)
+    t32.append(1234)
+    t32.append(86_399_999)
+    let t64 = arrow.Int64Builder.new()
+    t64.append(0)
+    t64.append(1_234_567)
+    t64.append(-1)
+    let ts_ms = arrow.Int64Builder.new()
+    ts_ms.append(0)
+    ts_ms.append(1_700_000_000_123)
+    ts_ms.append(-1)
+    let ts_us = arrow.Int64Builder.new()
+    ts_us.append(5)
+    ts_us.append(1_700_000_000_123_456)
+    ts_us.append(-5)
+    let ts_ns = arrow.Int64Builder.new()
+    ts_ns.append(7)
+    ts_ns.append(1_700_000_000_123_456_789)
+    ts_ns.append(-7)
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("d", .Date32, false),
+        arrow.Field.new("t32", .Time32 { unit: .Millisecond }, false),
+        arrow.Field.new("t64", .Time64 { unit: .Microsecond }, false),
+        arrow.Field.new("ts_ms", .Timestamp { unit: .Millisecond, timezone: .None }, false),
+        arrow.Field.new("ts_us", .Timestamp { unit: .Microsecond, timezone: .None }, false),
+        arrow.Field.new("ts_ns", .Timestamp { unit: .Nanosecond, timezone: .None }, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [
+            d32.finish_as(.Date32)?,
+            t32.finish_as(.Time32 { unit: .Millisecond })?,
+            t64.finish_as(.Time64 { unit: .Microsecond })?,
+            ts_ms.finish_as(.Timestamp { unit: .Millisecond, timezone: .None })?,
+            ts_us.finish_as(.Timestamp { unit: .Microsecond, timezone: .None })?,
+            ts_ns.finish_as(.Timestamp { unit: .Nanosecond, timezone: .None })?,
+        ],
+    )?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => assert p.i32_at(1) == 19000 && p.i32_at(2) == -1,
+        _ => assert false,
+    }
+    match batches[0].column(3) {
+        .Primitive(p) => assert p.i64_at(1) == 1_700_000_000_123,
+        _ => assert false,
+    }
+    match batches[0].column(5) {
+        .Primitive(p) => assert p.i64_at(1) == 1_700_000_000_123_456_789 && p.i64_at(2) == -7,
+        _ => assert false,
+    }
+}
+
+test "parquet normalizes date64 to date32" {
+    let d = arrow.Int64Builder.new()
+    d.append(86_400_000)
+    d.append(-1)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("d", .Date64, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [d.finish_as(.Date64)?])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema.fields[0].data_type == .Date32
+    match batches[0].column(0) {
+        .Primitive(p) => assert p.i32_at(0) == 1 && p.i32_at(1) == -1,
+        _ => assert false,
+    }
+}

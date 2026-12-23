@@ -19,13 +19,28 @@ pub struct Options {
 /// Nanoseconds in one Julian day.
 priv const NANOS_PER_DAY: i64 = 86_400_000_000_000
 
+/// Parquet logical-type annotation for temporal columns.
+@derive(Copy, Eq, Show)
+pub enum LogicalAnn {
+    Date
+    Time { unit: arrow.TimeUnit, adjusted: bool }
+    Timestamp { unit: arrow.TimeUnit, adjusted: bool }
+}
+
+/// Floor division for negative values.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
 pub fn Options.default() -> Options {
     Options { compression: .Uncompressed }
 }
 
 /// The shape of one Arrow field as Parquet sees it.
 enum Shape {
-    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, is_dict: bool, type_length: i32 }
+    Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, logical: Option<LogicalAnn>, is_dict: bool, type_length: i32 }
     Struct { children: Vec<ShapeField> }
     List { item: Box<ShapeField> }
 }
@@ -41,6 +56,7 @@ struct LeafSpec {
     path: Vec<str>
     phys_type: parquet.PhysicalType
     converted_type: Option<i32>
+    logical: Option<LogicalAnn>
     is_dict: bool
     type_length: i32
     max_def: u64
@@ -129,8 +145,8 @@ priv fn encoding_code(enc: parquet.Encoding) -> i32 {
 pub fn physical_type_of(dt: arrow.DataType) -> Option<parquet.PhysicalType> {
     match dt {
         .Boolean => .Some(.Boolean),
-        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .Date32 | .Time32 { .. } => .Some(.Int32),
-        .Int64 | .UInt64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Some(.Int64),
+        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .Date32 | .Date64 | .Time32 { .. } => .Some(.Int32),
+        .Int64 | .UInt64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Some(.Int64),
         .Float32 => .Some(.Float),
         .Float64 => .Some(.Double),
         .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => .Some(.ByteArray),
@@ -150,48 +166,70 @@ pub fn converted_type_of(dt: arrow.DataType) -> Option<i32> {
         .Int16 => .Some(16),
         .Int32 => .Some(17),
         .Int64 => .Some(18),
-        .Date32 => .Some(6),
+        .Date32 | .Date64 => .Some(6),
+        .Time32 { .. } => .Some(7),
+        .Time64 { unit: .Microsecond } => .Some(8),
+        .Timestamp { unit: .Millisecond } => .Some(9),
+        .Timestamp { unit: .Microsecond } => .Some(10),
+        .Timestamp { unit: .Second } => .Some(9),
+        _ => .None,
+    }
+}
+
+/// The Parquet logical annotation for an Arrow type, when one applies.
+pub fn logical_of(dt: arrow.DataType) -> Option<LogicalAnn> {
+    match dt {
+        .Date32 | .Date64 => .Some(.Date),
+        .Time32 { unit } => .Some(.Time { unit: if unit == .Second { .Millisecond } else { unit }, adjusted: false }),
+        .Time64 { unit } => .Some(.Time { unit: unit, adjusted: false }),
+        .Timestamp { unit, timezone } => {
+            let adjusted: bool = timezone is .Some(_)
+            let u: arrow.TimeUnit = if unit == .Second { .Millisecond } else { unit }
+            .Some(.Timestamp { unit: u, adjusted: adjusted })
+        },
         _ => .None,
     }
 }
 
 /// A flat leaf shape with no type length.
-priv fn flat_leaf(pt: parquet.PhysicalType, conv: Option<i32>, is_dict: bool) -> Shape {
-    .Leaf { phys_type: pt, converted_type: conv, is_dict: is_dict, type_length: 0 }
+priv fn flat_leaf(pt: parquet.PhysicalType, conv: Option<i32>, log: Option<LogicalAnn>, is_dict: bool) -> Shape {
+    .Leaf { phys_type: pt, converted_type: conv, logical: log, is_dict: is_dict, type_length: 0 }
 }
 
 /// A flat leaf shape for a primitive Arrow type.
 priv fn leaf_shape(move dt: arrow.DataType, is_dict: bool, options: Options) -> Shape fails { quiver.Error } {
     let conv: Option<i32> = converted_type_of(dt)
+    let log: Option<LogicalAnn> = logical_of(dt)
     match dt {
-        .Boolean => flat_leaf(.Boolean, conv, is_dict),
-        .Int8 => flat_leaf(.Int32, conv, is_dict),
-        .Int16 => flat_leaf(.Int32, conv, is_dict),
-        .Int32 => flat_leaf(.Int32, conv, is_dict),
-        .UInt8 => flat_leaf(.Int32, conv, is_dict),
-        .UInt16 => flat_leaf(.Int32, conv, is_dict),
-        .UInt32 => flat_leaf(.Int32, conv, is_dict),
-        .Int64 => flat_leaf(.Int64, conv, is_dict),
-        .UInt64 => flat_leaf(.Int64, conv, is_dict),
-        .Date32 => flat_leaf(.Int32, conv, is_dict),
-        .Date64 => flat_leaf(.Int64, conv, is_dict),
-        .Time32 { .. } => flat_leaf(.Int32, conv, is_dict),
-        .Time64 { .. } => flat_leaf(.Int64, conv, is_dict),
+        .Boolean => flat_leaf(.Boolean, conv, log, is_dict),
+        .Int8 => flat_leaf(.Int32, conv, log, is_dict),
+        .Int16 => flat_leaf(.Int32, conv, log, is_dict),
+        .Int32 => flat_leaf(.Int32, conv, log, is_dict),
+        .UInt8 => flat_leaf(.Int32, conv, log, is_dict),
+        .UInt16 => flat_leaf(.Int32, conv, log, is_dict),
+        .UInt32 => flat_leaf(.Int32, conv, log, is_dict),
+        .Int64 => flat_leaf(.Int64, conv, log, is_dict),
+        .UInt64 => flat_leaf(.Int64, conv, log, is_dict),
+        .Date32 => flat_leaf(.Int32, conv, log, is_dict),
+        .Date64 => flat_leaf(.Int32, conv, log, is_dict),
+        .Time32 { .. } => flat_leaf(.Int32, conv, log, is_dict),
+        .Time64 { .. } => flat_leaf(.Int64, conv, log, is_dict),
         .Timestamp { .. } => if options.int96_timestamps {
-            flat_leaf(.Int96, .None, is_dict)
+            flat_leaf(.Int96, .None, .None, is_dict)
         } else {
-            flat_leaf(.Int64, conv, is_dict)
+            flat_leaf(.Int64, conv, log, is_dict)
         },
-        .Duration { .. } => flat_leaf(.Int64, conv, is_dict),
-        .Float32 => flat_leaf(.Float, conv, is_dict),
-        .Float64 => flat_leaf(.Double, conv, is_dict),
-        .Utf8 => flat_leaf(.ByteArray, conv, is_dict),
-        .LargeUtf8 => flat_leaf(.ByteArray, conv, is_dict),
-        .Binary => flat_leaf(.ByteArray, conv, is_dict),
-        .LargeBinary => flat_leaf(.ByteArray, conv, is_dict),
+        .Duration { .. } => flat_leaf(.Int64, conv, log, is_dict),
+        .Float32 => flat_leaf(.Float, conv, log, is_dict),
+        .Float64 => flat_leaf(.Double, conv, log, is_dict),
+        .Utf8 => flat_leaf(.ByteArray, conv, log, is_dict),
+        .LargeUtf8 => flat_leaf(.ByteArray, conv, log, is_dict),
+        .Binary => flat_leaf(.ByteArray, conv, log, is_dict),
+        .LargeBinary => flat_leaf(.ByteArray, conv, log, is_dict),
         .FixedSizeBinary { byte_width } => .Leaf {
             phys_type: .FixedLenByteArray,
             converted_type: .None,
+            logical: .None,
             is_dict: is_dict,
             type_length: byte_width,
         },
@@ -243,13 +281,14 @@ priv fn plan_emit(
     let path: Vec<str> = parent_path.clone()
     path.push(field.name.clone())
     match field.shape {
-        .Leaf { phys_type, converted_type, is_dict, type_length } => {
+        .Leaf { phys_type, converted_type, logical, is_dict, type_length } => {
             let leaf_id: u64 = next_leaf
             next_leaf += 1
             leaves.push(LeafSpec {
                 path: move path,
                 phys_type: phys_type,
                 converted_type: converted_type,
+                logical: logical,
                 is_dict: is_dict,
                 type_length: type_length,
                 max_def: def_base + if field.nullable { 1 } else { 0 },
@@ -621,10 +660,18 @@ priv fn push_primitive_value(
         .Int64 => w.values.push_u64_le(a.i64_at(idx).to_u64()),
         .UInt64 => w.values.push_u64_le(a.u64_at(idx)),
         .Date32 => w.values.push_u32_le(a.i32_at(idx).to_u32()),
-        .Time32 { .. } => w.values.push_u32_le(a.i32_at(idx).to_u32()),
-        .Date64 => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Time32 { unit } => if unit == .Second {
+            w.values.push_u32_le((a.i32_at(idx).to_i64() * 1000).to_i32().to_u32())
+        } else {
+            w.values.push_u32_le(a.i32_at(idx).to_u32())
+        },
+        .Date64 => w.values.push_u32_le(floor_div(a.i64_at(idx), 86_400_000).to_u32()),
         .Time64 { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
-        .Timestamp { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
+        .Timestamp { unit, .. } => if unit == .Second {
+            w.values.push_u64_le(a.i64_at(idx).wrapping_mul(1000).to_u64())
+        } else {
+            w.values.push_u64_le(a.i64_at(idx).to_u64())
+        },
         .Duration { .. } => w.values.push_u64_le(a.i64_at(idx).to_u64()),
         .Float32 => w.values.push_u32_le(a.f32_at(idx).to_bits()),
         .Float64 => w.values.push_u64_le(a.f64_at(idx).to_bits()),
@@ -1019,11 +1066,55 @@ priv fn encode_column_chunk(
     cc.into_bytes()
 }
 
+/// Thrift `TimeUnit` union.
+priv fn encode_time_unit(unit: arrow.TimeUnit) -> std.bytes.Bytes {
+    let empty = CompactWriter.new()
+    empty.stop()
+    let u = CompactWriter.new()
+    let id: i16 = match unit {
+        .Millisecond => 1,
+        .Microsecond => 2,
+        .Nanosecond => 3,
+        .Second => 1,
+    }
+    u.struct_field(id, empty.into_bytes())
+    u.stop()
+    u.into_bytes()
+}
+
+/// Thrift `LogicalType` union for a temporal annotation.
+priv fn encode_logical(ann: LogicalAnn) -> std.bytes.Bytes {
+    let l = CompactWriter.new()
+    match ann {
+        .Date => {
+            let inner = CompactWriter.new()
+            inner.stop()
+            l.struct_field(6, inner.into_bytes())
+        },
+        .Time { unit, adjusted } => {
+            let inner = CompactWriter.new()
+            inner.bool_field(1, adjusted)
+            inner.struct_field(2, encode_time_unit(unit))
+            inner.stop()
+            l.struct_field(7, inner.into_bytes())
+        },
+        .Timestamp { unit, adjusted } => {
+            let inner = CompactWriter.new()
+            inner.bool_field(1, adjusted)
+            inner.struct_field(2, encode_time_unit(unit))
+            inner.stop()
+            l.struct_field(8, inner.into_bytes())
+        },
+    }
+    l.stop()
+    l.into_bytes()
+}
+
 /// Encode a list of shapes as thrift `SchemaElement`s, depth first.
 priv fn encode_schema_fields(move fields: Vec<ShapeField>, mut out: Vec<std.bytes.Bytes>) {
     for f in move fields {
         match f.shape {
-            .Leaf { phys_type, converted_type, type_length, .. } => {
+            .Leaf { phys_type, converted_type, logical, type_length, .. } => {
                 let se = CompactWriter.new()
                 se.i32_field(1, physical_code(phys_type))
                 if type_length > 0 {
@@ -1033,6 +1124,10 @@ priv fn encode_schema_fields(move fields: Vec<ShapeField>, mut out: Vec<std.byte
                 se.str_field(4, f.name)
                 match converted_type {
                     .Some(ct) => se.i32_field(6, ct),
+                    .None => {},
+                }
+                match logical {
+                    .Some(ann) => se.struct_field(10, encode_logical(ann)),
                     .None => {},
                 }
                 se.stop()

@@ -39,17 +39,64 @@ struct PlanNode {
     kind: NodeKind
 }
 
+/// Whether a converted type equals `code`.
+priv fn converted_is(c: Option<i32>, code: i32) -> bool {
+    match c {
+        .Some(x) => x == code,
+        .None => false,
+    }
+}
+
 /// Arrow data type for a Parquet physical/logical pair.
-priv fn arrow_type_of(pt: parquet.PhysicalType, converted: Option<i32>, type_length: u64) -> arrow.DataType fails { quiver.Error } {
+priv fn arrow_type_of(
+    pt: parquet.PhysicalType,
+    converted: Option<i32>,
+    logical: Option<LogicalAnn>,
+    type_length: u64,
+) -> arrow.DataType fails { quiver.Error } {
     match pt {
         .Boolean => .Boolean,
         .Int32 => {
+            if converted_is(converted, 6) {
+                return .Date32
+            }
+            if converted_is(converted, 7) {
+                return .Time32 { unit: .Millisecond }
+            }
+            match logical {
+                .Some(ann) => match ann {
+                    .Date => return .Date32,
+                    .Time { unit, .. } => return .Time32 { unit: if unit == .Second { .Millisecond } else { unit } },
+                    _ => {},
+                },
+                .None => {},
+            }
             match converted {
                 .Some(ct) => if ct >= 11 && ct <= 13 { .UInt32 } else { .Int32 },
                 .None => .Int32,
             }
         },
         .Int64 => {
+            if converted_is(converted, 8) {
+                return .Time64 { unit: .Microsecond }
+            }
+            if converted_is(converted, 9) {
+                return .Timestamp { unit: .Millisecond, timezone: .None }
+            }
+            if converted_is(converted, 10) {
+                return .Timestamp { unit: .Microsecond, timezone: .None }
+            }
+            match logical {
+                .Some(ann) => match ann {
+                    .Time { unit, .. } => return .Time64 { unit: if unit == .Millisecond { .Microsecond } else { unit } },
+                    .Timestamp { unit, adjusted } => return .Timestamp {
+                        unit: unit,
+                        timezone: if adjusted { .Some("UTC") } else { .None },
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
             match converted {
                 .Some(ct) => if ct == 14 { .UInt64 } else { .Int64 },
                 .None => .Int64,
@@ -107,7 +154,7 @@ priv fn build_plan_node(
                 .None => 0,
             }
             leaf_plans.push(LeafPlan { max_def: def, max_rep: rep_base, phys_type: pt, type_length: tlen })
-            let dt: arrow.DataType = arrow_type_of(pt, converted, tlen)?
+            let dt: arrow.DataType = arrow_type_of(pt, converted, elems[at].logical, tlen)?
             PlanNode {
                 field: arrow.Field.new(name, move dt, nullable),
                 def_level: def,
