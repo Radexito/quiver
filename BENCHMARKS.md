@@ -13,6 +13,8 @@ Run with `.tools/blood/blood bench --samples 10`.
 | `bench_decode_list_nulls` (null/empty lists, null elements) | 0.47 ms | 0.40 ms |
 | `bench_encode_flat_nulls` | 0.78 ms | 0.74 ms |
 | `bench_encode_list_nulls` | 0.35 ms | 0.32 ms |
+| `bench_decode_binary_heavy` (long strings, 20% nulls) | 0.22 ms | 0.16 ms |
+| `bench_encode_binary_heavy` | 0.37 ms | 0.34 ms |
 | `bench_decode_nested` (same data) | 0.64 ms | 0.60 ms |
 
 Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
@@ -23,7 +25,9 @@ buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
 Decode medians move with machine load (0.30 to 0.52 ms across runs); the
 numbers above are one run, the minimum is the steadier figure. The bench suite
 also covers null-heavy flat data, lists with null/empty entries and null
-elements, and struct columns. A direct
+elements, struct columns, and long binary/string columns. Byte-array decode
+tracks memory bandwidth: tightening its bounds checks left the time flat at
+about 0.16 ms for 20k long strings. A direct
 top-level leaf path (no index selection or plan walk, null bitmap only when
 needed, no stored definition levels) brought flat decode to 41 allocations and
 1.18 MB heap per iteration, from 65 and 1.43 MB.

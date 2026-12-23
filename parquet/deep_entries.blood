@@ -343,14 +343,15 @@ priv fn decode_entries(
         } else if pt == .ByteArray {
             let vpos: u64 = 0
             let data_len: u64 = values.len()
+            let page_len: u64 = page.len()
             if page_nulls == 0 {
                 for _ in 0..nvals {
-                    if vpos > page.len() || page.len() - vpos < 4 {
+                    if vpos > page_len || page_len - vpos < 4 {
                         fail .Truncated
                     }
                     let slen: u64 = std.bytes.load_u32_le(page, vpos).to_u64()
                     vpos += 4
-                    if slen > page.len() - vpos {
+                    if slen > page_len - vpos {
                         fail .Truncated
                     }
                     values.push_bytes(page[vpos..vpos + slen])
@@ -362,12 +363,12 @@ priv fn decode_entries(
                 for i in 0..nvals {
                     let valid: bool = level_scratch[i] == max_def
                     if valid {
-                        if vpos > page.len() || page.len() - vpos < 4 {
+                        if vpos > page_len || page_len - vpos < 4 {
                             fail .Truncated
                         }
                         let slen: u64 = std.bytes.load_u32_le(page, vpos).to_u64()
                         vpos += 4
-                        if slen > page.len() - vpos {
+                        if slen > page_len - vpos {
                             fail .Truncated
                         }
                         values.push_bytes(page[vpos..vpos + slen])

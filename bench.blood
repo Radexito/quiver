@@ -329,3 +329,58 @@ pub fn bench_decode_list_nulls(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+priv fn binary_heavy_input(rows: u64) -> Option<(arrow.Schema, Vec<arrow.RecordBatch>)> {
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("payload", .Binary, true)])
+    let builder = arrow.BinaryBuilder.with_capacity(rows, rows * 100)
+    for i in 0..rows {
+        if i % 5 == 0 {
+            builder.append_null()
+        } else {
+            let n: u64 = 64 + (i % 8) * 16
+            let buf = std.bytes.Bytes.with_capacity(n)
+            for k in 0..n {
+                buf.push_byte(((i + k) % 251).to_u8())
+            }
+            builder.append(buf.view_of()) ?? { return .None }
+        }
+    }
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [builder.finish()]) ?? {
+        return .None
+    }
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    .Some((move schema, move batches))
+}
+
+pub fn bench_encode_binary_heavy(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match binary_heavy_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    b.set_bytes_per_iter(20_000 * 100)
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+        acc = acc.wrapping_add(out.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_binary_heavy(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match binary_heavy_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let parquet_bytes: Vec<u8> = quiver.parquet.encode(schema, batches) ?? []
+    if parquet_bytes.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(parquet_bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(parquet_bytes) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
