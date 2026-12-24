@@ -611,7 +611,7 @@ priv fn empty_column_index() -> ColumnIndex {
 /// Whether a predicate literal can ever match a leaf of this physical type.
 priv fn predicate_compatible(pt: parquet.PhysicalType, value: parquet.PredValue) -> bool {
     match value {
-        .Int { .. } => pt == .Int32 || pt == .Int64 || pt == .Int96,
+        .Int { .. } => pt == .Int32 || pt == .Int64 || pt == .Int96 || pt == .Boolean,
         .Float { .. } => pt == .Float || pt == .Double,
         .Bytes { .. } => pt == .ByteArray || pt == .FixedLenByteArray,
     }
@@ -639,7 +639,7 @@ priv fn leaf_may_match(file: [u8], meta: FileMetadata, rg: u64, leaf_idx: u64, f
             boundary_order: 0,
             null_counts: [],
         }
-        if !page_can_match(ci, 0, pt, pred) {
+        if !page_can_match_typed(ci, 0, pt, cm.is_unsigned, pred) {
             return false
         }
     } else if cm.null_count is .Some(nc) && nc >= nrows {
@@ -648,7 +648,7 @@ priv fn leaf_may_match(file: [u8], meta: FileMetadata, rg: u64, leaf_idx: u64, f
     let pci: ColumnIndex = read_column_index(file, cm) ?? empty_column_index()
     if pci.min_values.len() > 0 {
         let any: bool = for pg in 0..pci.min_values.len() {
-            if page_can_match(pci, pg, pt, pred) {
+            if page_can_match_typed(pci, pg, pt, cm.is_unsigned, pred) {
                 break true
             }
         } else {
@@ -728,6 +728,16 @@ pub fn decode_file_filtered(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, 
 /// Whether element `k` of a primitive/binary array matches `f`.
 priv fn element_matches(arr: arrow.Array, k: u64, f: Filter) -> bool {
     match arr {
+        .Boolean(a) => {
+            if !a.is_valid(k) {
+                return false
+            }
+            if f.value is .Int { v } {
+                a.value(k) == (v != 0)
+            } else {
+                false
+            }
+        },
         .Primitive(p) => {
             if !p.is_valid(k) {
                 return false
@@ -817,6 +827,15 @@ priv fn element_matches(arr: arrow.Array, k: u64, f: Filter) -> bool {
 /// Apply one predicate to a row mask; unsupported types leave it untouched.
 priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
     match arr {
+        .Boolean(a) => for i in 0..a.len() {
+            if !a.is_valid(i) {
+                mask[i] = false
+            } else if f.value is .Int { v } {
+                mask[i] = mask[i] && (a.value(i) == (v != 0))
+            } else {
+                mask[i] = false
+            }
+        },
         .Primitive(p) => match p.data_type() {
             .Int32 | .Date32 | .Time32 { .. } => for i in 0..p.len() {
                 if !p.is_valid(i) {
@@ -1052,7 +1071,7 @@ priv fn page_mask_for(file: [u8], meta: FileMetadata, rg: u64, f: Filter) -> Vec
     let pred = parquet.Predicate { col_index: f.column, op: f.op, value: f.value.clone() }
     let pruned: bool = false
     for p in 0..ci.min_values.len() {
-        let keep: bool = page_can_match(ci, p, cm.phys_type, pred)
+        let keep: bool = page_can_match_typed(ci, p, cm.phys_type, cm.is_unsigned, pred)
         if !keep {
             pruned = true
         }

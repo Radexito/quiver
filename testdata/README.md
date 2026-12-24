@@ -142,3 +142,14 @@ pq.write_table(t, 'testdata/struct_groups.parquet', row_group_size=100,
                use_dictionary=False, compression='NONE',
                data_page_version='1.0', write_page_index=True)
 ```
+
+`lz4.parquet` and `brotli.parquet` are 200-row files written by pyarrow with
+the LZ4 and Brotli codecs, used by the codec reader tests:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({'x': pa.array(list(range(200)), pa.int64()),
+               's': pa.array(['abcde' * 3 for _ in range(200)], pa.string())})
+pq.write_table(t, 'testdata/lz4.parquet', compression='LZ4')
+pq.write_table(t, 'testdata/brotli.parquet', compression='BROTLI')
+```

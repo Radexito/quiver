@@ -182,6 +182,19 @@ fn BitSink.push_bits_from(mut s: BitSink, src: [u8], from: u64, count: u64) {
     }
 }
 
+/// Read bit `i` from a sink, including bits still pending in `acc`.
+fn BitSink.bit_at(s: BitSink, i: u64) -> bool {
+    let bytes_len: u64 = s.bytes.len()
+    if i < bytes_len * 8 {
+        return get_bit(s.bytes.view_of(), i)
+    }
+    let off: u64 = i - bytes_len * 8
+    if off >= s.n {
+        return false
+    }
+    ((s.acc >> off) & 1) == 1
+}
+
 fn BitSink.finish(move s: BitSink) -> std.bytes.Bytes {
     if s.n > 0 {
         s.bytes.push_byte(s.acc.to_u8())
@@ -497,6 +510,59 @@ priv fn decompress_page(
             fail .InvalidPage
         }
         return std.bytes.Bytes.from_vec(move out)
+    }
+    if codec == .Brotli {
+        let out: Vec<u8> = try {
+            brotli.decompress(body, expected)?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+        if out.len() != expected {
+            fail .InvalidPage
+        }
+        return std.bytes.Bytes.from_vec(move out)
+    }
+    if codec == .Lz4Raw {
+        let out: Vec<u8> = try {
+            lz4.decompress_block(body, expected)?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+        if out.len() != expected {
+            fail .InvalidPage
+        }
+        return std.bytes.Bytes.from_vec(move out)
+    }
+    if codec == .Lz4 {
+        // Hadoop LZ4 framing: repeated [u32 big-endian length][raw LZ4 block].
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected)
+        let pos: u64 = 0
+        while pos < body.len() {
+            if body.len() - pos < 4 {
+                fail .InvalidPage
+            }
+            let block_len: u64 = std.bytes.load_u32_be(body, pos).to_u64()
+            pos += 4
+            let block: Vec<u8> = try {
+                lz4.decompress_block(body[pos..body.len()], block_len)?
+            } catch {
+                // Some writers emit a bare LZ4 block without Hadoop framing.
+                _ => try {
+                    lz4.decompress_block(body, expected)?
+                } catch {
+                    _ => fail .InvalidPage,
+                },
+            }
+            if block.len() != block_len {
+                fail .InvalidPage
+            }
+            out.push_bytes(block.view_of())
+            pos = body.len()
+        }
+        if out.len() != expected {
+            fail .InvalidPage
+        }
+        return move out
     }
     fail .UnsupportedCodec
 }

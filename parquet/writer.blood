@@ -7,6 +7,7 @@ pub enum Compression {
     Snappy
     Gzip
     Zstd
+    Lz4Raw
 }
 
 /// Data page layout the writer emits.
@@ -322,7 +323,6 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
         return false
     }
     let dict: std.bytes.Bytes = std.bytes.Bytes.new()
-    let prev: u64 = 0
     for k in 0..dict_offsets.len() {
         let a: u64 = if k == 0 { 0 } else { dict_offsets[k - 1] }
         let b: u64 = dict_offsets[k]
@@ -1470,12 +1470,12 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
     }
     // A constant level list is one RLE run.
     let first: u32 = values[0]
-    let same: bool = true
-    for i in 1..values.len() {
+    let same: bool = for i in 1..values.len() {
         if values[i] != first {
-            same = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if same {
         write_varint(mut out, values.len() << 1)
@@ -1697,54 +1697,211 @@ priv fn stats_unsigned(ct: Option<i32>) -> bool {
     }
 }
 
+/// Expand a dictionary leaf's PLAIN values (length-prefixed for byte arrays).
+priv fn expand_dictionary_values(lw: LeafWriter, spec: LeafSpec) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dict: [u8] = lw.dict_values.view_of()
+    if spec.phys_type == .ByteArray {
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let pos: u64 = 0
+        for _ in 0..lw.dict_len {
+            if pos > dict.len() || dict.len() - pos < 4 {
+                break
+            }
+            let n: u64 = std.bytes.load_u32_le(dict, pos).to_u64()
+            pos += 4
+            if n > dict.len() - pos {
+                break
+            }
+            starts.push(pos)
+            ends.push(pos + n)
+            pos += n
+        }
+        if starts.len() != lw.dict_len {
+            return out
+        }
+        for i in 0..lw.codes.len() {
+            let code: u64 = lw.codes[i].to_u64()
+            if code >= lw.dict_len {
+                break
+            }
+            let a: u64 = starts[code]
+            let b: u64 = ends[code]
+            out.push_u32_le((b - a).to_u32())
+            out.push_bytes(dict[a..b])
+        }
+        return out
+    }
+    let width: u64 = value_width(spec.phys_type, spec.type_length.to_u64())
+    if width == 0 {
+        return out
+    }
+    for i in 0..lw.codes.len() {
+        let code: u64 = lw.codes[i].to_u64()
+        if code >= lw.dict_len {
+            break
+        }
+        out.push_bytes(dict[code * width..code * width + width])
+    }
+    out
+}
+
 /// Min/max and null count for one leaf column chunk.
+///
+/// Dictionary, boolean and unsigned columns are all covered.
 priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
+    let nulls = u64_count_nulls(lw.defs.view_of(), spec.max_def)
+    if spec.is_dict && lw.dict_len > 0 {
+        if spec.phys_type == .Boolean {
+            return EncodedStats {
+                null_count: nulls.to_i64(),
+                min_bytes: std.bytes.Bytes.new(),
+                max_bytes: std.bytes.Bytes.new(),
+                has_min_max: false,
+            }
+        }
+        let expanded: std.bytes.Bytes = expand_dictionary_values(lw, spec)
+        return compute_stats_values(nulls, lw.entries, lw.defs.view_of(), expanded.view_of(), lw.bool_bits, spec)
+    }
+    compute_stats_values(nulls, lw.entries, lw.defs.view_of(), lw.values.view_of(), lw.bool_bits, spec)
+}
+
+/// Count entries whose definition level is below max_def.
+priv fn u64_count_nulls(defs: [u32], max_def: u64) -> u64 {
     let nulls: u64 = 0
-    for i in 0..lw.defs.len() {
-        if lw.defs[i].to_u64() < spec.max_def {
+    for d in defs {
+        if d.to_u64() < max_def {
             nulls += 1
         }
     }
+    nulls
+}
+
+/// Min/max for one leaf from its PLAIN values (or bool bits).
+priv fn compute_stats_values(
+    nulls: u64,
+    entries: u64,
+    defs: [u32],
+    vals: [u8],
+    bool_bits: BitSink,
+    spec: LeafSpec,
+) -> EncodedStats {
     let min_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let max_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let has: bool = false
-    let skip: bool = spec.is_dict || spec.phys_type == .Boolean || stats_unsigned(spec.converted_type)
-    if !skip {
-        if spec.phys_type == .Int32 {
-            let vals: [u8] = lw.values.view_of()
-            let lo: i32 = 0
-            let hi: i32 = 0
-            let first: bool = true
-            let vi: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
+    if spec.phys_type == .Boolean {
+        let vi: u64 = 0
+        let saw_true: bool = false
+        let saw_false: bool = false
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                let bit: bool = bool_bits.bit_at(vi)
+                vi += 1
+                if bit { saw_true = true } else { saw_false = true }
+            }
+        }
+        if vi > 0 {
+            min_b.push_byte(if saw_false { 0 } else { 1 })
+            max_b.push_byte(if saw_true { 1 } else { 0 })
+            has = true
+        }
+    } else if spec.phys_type == .Int32 {
+        let lo: i32 = 0
+        let hi: i32 = 0
+        let ulo: u32 = 0
+        let uhi: u32 = 0
+        let first: bool = true
+        let unsigned: bool = stats_unsigned(spec.converted_type)
+        let vi: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                if unsigned {
+                    let v: u32 = std.bytes.load_u32_le(vals, vi * 4)
+                    if first {
+                        ulo = v
+                        uhi = v
+                    } else {
+                        if v < ulo { ulo = v }
+                        if v > uhi { uhi = v }
+                    }
+                } else {
                     let v: i32 = std.bytes.load_i32_le(vals, vi * 4)
-                    vi += 1
                     if first {
                         lo = v
                         hi = v
-                        first = false
                     } else {
                         if v < lo { lo = v }
                         if v > hi { hi = v }
                     }
                 }
+                vi += 1
+                first = false
             }
-            if !first {
+        }
+        if !first {
+            if unsigned {
+                min_b.push_u32_le(ulo)
+                max_b.push_u32_le(uhi)
+            } else {
                 min_b.push_u32_le(lo.to_u32())
                 max_b.push_u32_le(hi.to_u32())
-                has = true
             }
-        } else if spec.phys_type == .Int64 {
-            let vals: [u8] = lw.values.view_of()
-            let lo: i64 = 0
-            let hi: i64 = 0
-            let first: bool = true
-            let vi: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
+            has = true
+        }
+    } else if spec.phys_type == .Int64 {
+        let lo: i64 = 0
+        let hi: i64 = 0
+        let ulo: u64 = 0
+        let uhi: u64 = 0
+        let first: bool = true
+        let unsigned: bool = stats_unsigned(spec.converted_type)
+        let vi: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                if unsigned {
+                    let v: u64 = std.bytes.load_u64_le(vals, vi * 8)
+                    if first {
+                        ulo = v
+                        uhi = v
+                    } else {
+                        if v < ulo { ulo = v }
+                        if v > uhi { uhi = v }
+                    }
+                } else {
                     let v: i64 = std.bytes.load_i64_le(vals, vi * 8)
-                    vi += 1
+                    if first {
+                        lo = v
+                        hi = v
+                    } else {
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                }
+                vi += 1
+                first = false
+            }
+        }
+        if !first {
+            if unsigned {
+                min_b.push_u64_le(ulo)
+                max_b.push_u64_le(uhi)
+            } else {
+                min_b.push_u64_le(lo.to_u64())
+                max_b.push_u64_le(hi.to_u64())
+            }
+            has = true
+        }
+    } else if spec.phys_type == .Float {
+        let lo: f32 = 0.0
+        let hi: f32 = 0.0
+        let first: bool = true
+        let vi: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(vals, vi * 4))
+                vi += 1
+                if !std.f32.is_nan(v) {
                     if first {
                         lo = v
                         hi = v
@@ -1755,81 +1912,85 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                     }
                 }
             }
-            if !first {
-                min_b.push_u64_le(lo.to_u64())
-                max_b.push_u64_le(hi.to_u64())
-                has = true
+        }
+        if !first {
+            min_b.push_u32_le(lo.to_bits())
+            max_b.push_u32_le(hi.to_bits())
+            has = true
+        }
+    } else if spec.phys_type == .Double {
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        let first: bool = true
+        let vi: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(vals, vi * 8))
+                vi += 1
+                if !std.f64.is_nan(v) {
+                    if first {
+                        lo = v
+                        hi = v
+                        first = false
+                    } else {
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                }
             }
-        } else if spec.phys_type == .Float {
-            let vals: [u8] = lw.values.view_of()
-            let lo: f32 = 0.0
-            let hi: f32 = 0.0
-            let first: bool = true
-            let vi: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(vals, vi * 4))
-                    vi += 1
-                    if !std.f32.is_nan(v) {
-                        if first {
-                            lo = v
-                            hi = v
-                            first = false
-                        } else {
-                            if v < lo { lo = v }
-                            if v > hi { hi = v }
+        }
+        if !first {
+            min_b.push_u64_le(lo.to_bits())
+            max_b.push_u64_le(hi.to_bits())
+            has = true
+        }
+    } else if spec.phys_type == .ByteArray {
+        let first: bool = true
+        let pos: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                if pos > vals.len() || vals.len() - pos < 4 {
+                    break
+                }
+                let n: u64 = std.bytes.load_u32_le(vals, pos).to_u64()
+                pos += 4
+                if n > vals.len() - pos {
+                    break
+                }
+                let v: [u8] = vals[pos..pos + n]
+                pos += n
+                if first {
+                    min_b.push_bytes(v)
+                    max_b.push_bytes(v)
+                    first = false
+                } else {
+                    let less: bool = bytes_lt(v, min_b.view_of())
+                    if less {
+                        min_b.clear()
+                        min_b.push_bytes(v)
+                    } else {
+                        let greater: bool = bytes_lt(max_b.view_of(), v)
+                        if greater {
+                            max_b.clear()
+                            max_b.push_bytes(v)
                         }
                     }
                 }
             }
-            if !first {
-                min_b.push_u32_le(lo.to_bits())
-                max_b.push_u32_le(hi.to_bits())
-                has = true
-            }
-        } else if spec.phys_type == .Double {
-            let vals: [u8] = lw.values.view_of()
-            let lo: f64 = 0.0
-            let hi: f64 = 0.0
+        }
+        has = !first
+    } else if spec.phys_type == .FixedLenByteArray {
+        let width: u64 = spec.type_length.to_u64()
+        if width > 0 {
             let first: bool = true
             let vi: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(vals, vi * 8))
+            for i in 0..entries {
+                if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                    if (vi + 1) * width > vals.len() {
+                        break
+                    }
+                    let v: [u8] = vals[vi * width..vi * width + width]
                     vi += 1
-                    if !std.f64.is_nan(v) {
-                        if first {
-                            lo = v
-                            hi = v
-                            first = false
-                        } else {
-                            if v < lo { lo = v }
-                            if v > hi { hi = v }
-                        }
-                    }
-                }
-            }
-            if !first {
-                min_b.push_u64_le(lo.to_bits())
-                max_b.push_u64_le(hi.to_bits())
-                has = true
-            }
-        } else if spec.phys_type == .ByteArray {
-            let vals: [u8] = lw.values.view_of()
-            let first: bool = true
-            let pos: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    if pos > vals.len() || vals.len() - pos < 4 {
-                        break
-                    }
-                    let n: u64 = std.bytes.load_u32_le(vals, pos).to_u64()
-                    pos += 4
-                    if n > vals.len() - pos {
-                        break
-                    }
-                    let v: [u8] = vals[pos..pos + n]
-                    pos += n
                     if first {
                         min_b.push_bytes(v)
                         max_b.push_bytes(v)
@@ -1850,86 +2011,51 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                 }
             }
             has = !first
-        } else if spec.phys_type == .FixedLenByteArray {
-            let width: u64 = spec.type_length.to_u64()
-            if width > 0 {
-                let vals: [u8] = lw.values.view_of()
-                let first: bool = true
-                let vi: u64 = 0
-                for i in 0..lw.entries {
-                    if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                        if (vi + 1) * width > vals.len() {
-                            break
-                        }
-                        let v: [u8] = vals[vi * width..vi * width + width]
-                        vi += 1
-                        if first {
-                            min_b.push_bytes(v)
-                            max_b.push_bytes(v)
-                            first = false
-                        } else {
-                            let less: bool = bytes_lt(v, min_b.view_of())
-                            if less {
-                                min_b.clear()
-                                min_b.push_bytes(v)
-                            } else {
-                                let greater: bool = bytes_lt(max_b.view_of(), v)
-                                if greater {
-                                    max_b.clear()
-                                    max_b.push_bytes(v)
-                                }
-                            }
-                        }
-                    }
+        }
+    } else if spec.phys_type == .Int96 {
+        let first: bool = true
+        let min_at: u64 = 0
+        let max_at: u64 = 0
+        let min_julian: i32 = 0
+        let min_nanos: i64 = 0
+        let max_julian: i32 = 0
+        let max_nanos: i64 = 0
+        let vi: u64 = 0
+        for i in 0..entries {
+            if spec.max_def == 0 || defs[i].to_u64() == spec.max_def {
+                let at: u64 = vi * 12
+                vi += 1
+                if at + 12 > vals.len() {
+                    break
                 }
-                has = !first
-            }
-        } else if spec.phys_type == .Int96 {
-            let vals: [u8] = lw.values.view_of()
-            let first: bool = true
-            let min_at: u64 = 0
-            let max_at: u64 = 0
-            let min_julian: i32 = 0
-            let min_nanos: i64 = 0
-            let max_julian: i32 = 0
-            let max_nanos: i64 = 0
-            let vi: u64 = 0
-            for i in 0..lw.entries {
-                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let at: u64 = vi * 12
-                    vi += 1
-                    if at + 12 > vals.len() {
-                        break
-                    }
-                    let nanos: i64 = std.bytes.load_i64_le(vals, at)
-                    let julian: i32 = std.bytes.load_i32_le(vals, at + 8)
-                    if first {
-                        first = false
+                let nanos: i64 = std.bytes.load_i64_le(vals, at)
+                let julian: i32 = std.bytes.load_i32_le(vals, at + 8)
+                if first {
+                    first = false
+                    min_at = at
+                    max_at = at
+                    min_julian = julian
+                    min_nanos = nanos
+                    max_julian = julian
+                    max_nanos = nanos
+                } else {
+                    if julian < min_julian || (julian == min_julian && nanos < min_nanos) {
                         min_at = at
-                        max_at = at
                         min_julian = julian
                         min_nanos = nanos
+                    }
+                    if julian > max_julian || (julian == max_julian && nanos > max_nanos) {
+                        max_at = at
                         max_julian = julian
                         max_nanos = nanos
-                    } else {
-                        if julian < min_julian || (julian == min_julian && nanos < min_nanos) {
-                            min_at = at
-                            min_julian = julian
-                            min_nanos = nanos
-                        }
-                        if julian > max_julian || (julian == max_julian && nanos > max_nanos) {
-                            max_at = at
-                            max_julian = julian
-                            max_nanos = nanos
-                        }
                     }
                 }
             }
-            if !first {
-                min_b.push_bytes(vals[min_at..min_at + 12])
-                max_b.push_bytes(vals[max_at..max_at + 12])
-                has = true
-            }
+        }
+        if !first {
+            min_b.push_bytes(vals[min_at..min_at + 12])
+            max_b.push_bytes(vals[max_at..max_at + 12])
+            has = true
         }
     }
     EncodedStats {
@@ -1981,6 +2107,14 @@ priv fn compress_page(move body: std.bytes.Bytes, compression: Compression) -> s
     if compression == .Zstd {
         return std.bytes.Bytes.from_vec(std.compress.zstd.compress(body.view_of()))
     }
+    if compression == .Lz4Raw {
+        let compressed: Vec<u8> = try {
+            lz4.compress_block(body.view_of())?
+        } catch {
+            _ => fail .InvalidPage,
+        }
+        return std.bytes.Bytes.from_vec(move compressed)
+    }
     fail .UnsupportedCodec
 }
 
@@ -1991,6 +2125,7 @@ priv fn compression_code(compression: Compression) -> i32 {
         .Snappy => 1,
         .Gzip => 2,
         .Zstd => 6,
+        .Lz4Raw => 7,
     }
 }
 

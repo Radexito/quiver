@@ -14,6 +14,7 @@ pub struct SchemaElementMeta {
     pub num_children: Option<i32>
     pub converted_type: Option<i32>
     pub logical: Option<LogicalAnn>
+    pub is_unsigned: bool
 }
 
 /// One column chunk's `ColumnMetaData` (the fields Quiver reads).
@@ -30,6 +31,7 @@ pub struct ColumnMeta {
     pub column_index_length: Option<i32>
     pub bloom_filter_offset: Option<i64>
     pub bloom_filter_length: Option<i32>
+    pub is_unsigned: bool = false
     pub has_min_max: bool
     pub min_value: Vec<u8>
     pub max_value: Vec<u8>
@@ -137,17 +139,39 @@ priv fn read_time_type(
     }
 }
 
-/// Thrift `LogicalType` union; only temporal members are kept.
-priv fn read_logical_type(data: [u8], mut r: CompactReader, depth: u64) -> Option<LogicalAnn> fails { quiver.Error } {
+/// Thrift `IntType`; returns whether the integer is signed (default true).
+priv fn read_int_type_is_signed(data: [u8], mut r: CompactReader, depth: u64) -> bool fails { quiver.Error } {
     if depth > 64 {
         fail .InvalidThrift
     }
-    let ann: Option<LogicalAnn> = .None
+    let is_signed: bool = true
     let last_id: i16 = 0
     loop {
         let fh = read_field_header(data, mut r, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return ann
+            return is_signed
+        }
+        if fh.field_id == 2 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
+            is_signed = fh.wire_type == CT_BOOL_TRUE
+            skip_field(data, mut r, fh.wire_type, depth + 1)?
+        } else {
+            skip_field(data, mut r, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+/// Thrift `LogicalType` union; returns the temporal annotation and unsigned flag.
+priv fn read_logical_type(data: [u8], mut r: CompactReader, depth: u64) -> (Option<LogicalAnn>, bool) fails { quiver.Error } {
+    if depth > 64 {
+        fail .InvalidThrift
+    }
+    let ann: Option<LogicalAnn> = .None
+    let is_unsigned: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = read_field_header(data, mut r, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return (ann, is_unsigned)
         }
         if fh.field_id == 6 && fh.wire_type == CT_STRUCT {
             ann = .Some(.Date)
@@ -156,6 +180,10 @@ priv fn read_logical_type(data: [u8], mut r: CompactReader, depth: u64) -> Optio
             ann = .Some(read_time_type(data, mut r, depth + 1, false)?)
         } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
             ann = .Some(read_time_type(data, mut r, depth + 1, true)?)
+        } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
+            if !read_int_type_is_signed(data, mut r, depth + 1)? {
+                is_unsigned = true
+            }
         } else {
             skip_field(data, mut r, fh.wire_type, depth + 1)?
         }
@@ -184,6 +212,7 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
     let num_children: Option<i32> = .None
     let converted_type: Option<i32> = .None
     let logical: Option<LogicalAnn> = .None
+    let is_unsigned: bool = false
     let last_id: i16 = 0
     loop {
         let fh = read_field_header(data, mut r, mut last_id)?
@@ -199,6 +228,7 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
                 num_children: num_children,
                 converted_type: converted_type,
                 logical: logical,
+                is_unsigned: is_unsigned,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
@@ -215,7 +245,11 @@ priv fn read_schema_element(data: [u8], mut r: CompactReader, depth: u64) -> Sch
         } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
             converted_type = .Some(read_i32(data, mut r)?)
         } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            logical = read_logical_type(data, mut r, depth + 1)?
+            let (ann, unsigned) = read_logical_type(data, mut r, depth + 1)?
+            logical = ann
+            if unsigned {
+                is_unsigned = true
+            }
         } else {
             skip_field(data, mut r, fh.wire_type, depth + 1)?
         }
@@ -485,6 +519,27 @@ pub fn read_file_metadata(file: [u8]) -> FileMetadata fails { quiver.Error } {
     }
     if !has_version || !has_schema || !has_rows || num_rows < 0 {
         fail .InvalidThrift
+    }
+    // Match schema leaves to column chunks (same depth-first order).
+    let leaf_unsigned: Vec<bool> = []
+    for e in schema {
+        match e.phys_type {
+            .Some(_) => {
+                let unsigned: bool = e.is_unsigned || match e.converted_type {
+                    .Some(ct) => ct >= 11 && ct <= 14,
+                    .None => false,
+                }
+                leaf_unsigned.push(unsigned)
+            },
+            .None => {},
+        }
+    }
+    for rg in 0..row_groups.len() {
+        for c in 0..row_groups[rg].columns.len() {
+            if c < leaf_unsigned.len() {
+                row_groups[rg].columns[c].is_unsigned = leaf_unsigned[c]
+            }
+        }
     }
     FileMetadata {
         version: version,

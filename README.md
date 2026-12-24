@@ -15,8 +15,8 @@ writes whole columns.
   - One row group per record batch, optionally split into data pages
     (`Options { max_page_rows: n }`).
   - PLAIN or dictionary values, V1 or V2 data pages
-    (`Options { page_version: .V2 }`), optional Snappy, Gzip or Zstd
-    compression.
+    (`Options { page_version: .V2 }`), optional Snappy, Gzip, Zstd or
+    LZ4_RAW compression.
   - Boolean, signed/unsigned integers, float32/float64, UTF-8 and binary
     strings, fixed-size binary, date32/date64, time, timestamp and duration.
   - Timestamps can be written as INT96 with
@@ -52,7 +52,7 @@ writes whole columns.
     DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT
     encodings, RLE-encoded booleans, and RLE or legacy BIT_PACKED levels.
   - Reads INT96 timestamps and FIXED_LEN_BYTE_ARRAY values.
-  - Decodes Snappy, Gzip and Zstd compressed pages.
+  - Decodes Snappy, Gzip, Zstd, LZ4, LZ4_RAW and Brotli compressed pages.
   - Rebuilds nested arrays from repetition/definition levels.
   - Reads back the page indexes for page-level pruning (`page_can_match`)
     and bloom filters (`read_bloom_filter`, `bloom_can_match`).
@@ -62,6 +62,8 @@ writes whole columns.
     column while decoding (flat and nested schemas, multiple filters).
   - List and Struct filters are existential: a container row matches when any
     value under it matches; null containers never match.
+  - Boolean filters use `.Int { v: 0 | 1 }` (Parquet's `PredValue` has no
+    boolean variant); unsigned columns are compared unsigned during pruning.
   - Nested results are filtered by row mask for Leaf, List and Struct columns.
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
@@ -78,7 +80,7 @@ read back as equal tables. Fixtures live in `testdata/`.
 The package has a small demo entry:
 
 ```sh
-blood run -- write /tmp/quiver_demo.parquet [snappy|gzip|zstd] [v2] [delta|bss|dla|dba]
+blood run -- write /tmp/quiver_demo.parquet [snappy|gzip|zstd|lz4] [v2] [delta|bss|dla|dba]
 blood run -- convert /tmp/in.parquet /tmp/out.parquet [int96] [v2] [nodict] [bloom] [multipage] [delta|bss|dla|dba]
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
 blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
@@ -89,8 +91,8 @@ blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 `convert` reads any flat or nested Parquet file and writes it back,
 `ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
 rows matching one column predicate (0-based root column index, op one of
-`eq ne lt le gt ge`; the value is parsed as int, float or text from the leaf
-types under that column). Row groups are pruned first with statistics, page indexes
+`eq ne lt le gt ge`; the value is parsed as int, float, boolean (`true`/`false`)
+or text from the leaf types under that column). Row groups are pruned first with statistics, page indexes
 and bloom filters, then the decoded rows are filtered exactly.
 
 ## Layout

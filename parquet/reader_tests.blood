@@ -253,3 +253,40 @@ test "parquet writer compresses with gzip and zstd" {
         check_i64(decoded[0].column(0), [.Some(5), .None, .Some(-9)])
     }
 }
+
+test "parquet reader decodes lz4 and brotli pages" {
+    provide { std.sys.Host } {
+        let lz4_data: Vec<u8> = std.sys.Fs.read("testdata/lz4.parquet")?
+        let (lz4_schema, lz4_batches) = decode_file(lz4_data)?
+        assert lz4_schema.num_fields() == 2
+        assert lz4_batches[0].num_rows() == 200
+        match lz4_batches[0].column(0) {
+            .Primitive(p) => assert p.i64_at(0) == 0 && p.i64_at(199) == 199,
+            _ => assert false,
+        }
+        match lz4_batches[0].column(1) {
+            .Binary(a) => assert a.get_str(0)? == .Some("abcdeabcdeabcde"),
+            _ => assert false,
+        }
+        let brotli_data: Vec<u8> = std.sys.Fs.read("testdata/brotli.parquet")?
+        let (brotli_schema, brotli_batches) = decode_file(brotli_data)?
+        assert brotli_schema.num_fields() == 2
+        assert brotli_batches[0].num_rows() == 200
+        match brotli_batches[0].column(0) {
+            .Primitive(p) => assert p.i64_at(0) == 0 && p.i64_at(199) == 199,
+            _ => assert false,
+        }
+    }
+}
+
+test "parquet writer emits lz4 raw pages" {
+    let b = arrow.Int64Builder.new()
+    b.append(4)
+    b.append_null()
+    b.append(9)
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("n", .Int64, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { compression: .Lz4Raw })?
+    let (_, decoded) = decode_file(bytes)?
+    check_i64(decoded[0].column(0), [.Some(4), .None, .Some(9)])
+}

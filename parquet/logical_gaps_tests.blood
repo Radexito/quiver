@@ -1,0 +1,176 @@
+namespace quiver.parquet
+
+test "parquet writer records statistics for boolean unsigned and dictionary columns" {
+    let f = arrow.BooleanBuilder.new()
+    f.append(true)
+    f.append(false)
+    f.append_null()
+    f.append(true)
+    let u32b = arrow.UInt32Builder.with_capacity(8)
+    u32b.append(0)
+    u32b.append(5)
+    u32b.append(4_000_000_000)
+    u32b.append_null()
+    let u64b = arrow.UInt64Builder.with_capacity(8)
+    u64b.append(0)
+    u64b.append(5)
+    u64b.append(18_000_000_000_000_000_000)
+    u64b.append_null()
+    let sb = arrow.StringBuilder.new()
+    sb.append("bb")?
+    sb.append("aa")?
+    sb.append_null()
+    sb.append("bb")?
+    let dict_opt = dictionary_encode(sb.finish())?
+    let da: arrow.DictionaryArray = match dict_opt {
+        .Some(x) => x,
+        .None => { assert false; return },
+    }
+    let ds: arrow.DataType = .Dictionary { key_type: .Int32, value_type: Box.new(.Utf8), ordered: false }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("flag", .Boolean, true),
+        arrow.Field.new("u32", .UInt32, true),
+        arrow.Field.new("u64", .UInt64, true),
+        arrow.Field.new("s", move ds, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [f.finish(), u32b.finish(), u64b.finish(), arrow.Array.Dictionary(da)],
+    )?
+    let bytes: Vec<u8> = encode(schema.clone(), [batch])?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let cols: Vec<ColumnMeta> = meta.row_groups[0].columns
+    // Boolean: min false (0), max true (1)
+    assert cols[0].has_min_max
+    assert cols[0].min_value.len() == 1 && cols[0].min_value[0] == 0
+    assert cols[0].max_value.len() == 1 && cols[0].max_value[0] == 1
+    // Unsigned int32: 0..4_000_000_000
+    assert cols[1].has_min_max
+    assert std.bytes.load_u32_le(cols[1].min_value, 0) == 0
+    assert std.bytes.load_u32_le(cols[1].max_value, 0) == 4_000_000_000
+    // Unsigned int64: 0..18e18
+    assert cols[2].has_min_max
+    assert std.bytes.load_u64_le(cols[2].min_value, 0) == 0
+    assert std.bytes.load_u64_le(cols[2].max_value, 0) == 18_000_000_000_000_000_000
+    // Dictionary string: aa..bb
+    assert cols[3].has_min_max
+    assert std.bytes.eq(cols[3].min_value, b"aa")
+    assert std.bytes.eq(cols[3].max_value, b"bb")
+
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema.num_fields() == 4
+    assert batches[0].num_rows() == 4
+}
+
+test "unsigned statistics prune row groups and pages correctly" {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("u", .UInt32, false),
+    ])
+    let small = arrow.UInt32Builder.with_capacity(8)
+    small.append(1)
+    small.append(2)
+    let big = arrow.UInt32Builder.with_capacity(8)
+    big.append(3_000_000_000)
+    big.append(3_500_000_000)
+    let b0: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [small.finish()])?
+    let b1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [big.finish()])?
+    let batches: Vec<arrow.RecordBatch> = [b0, b1]
+    let bytes: Vec<u8> = encode(schema.clone(), batches)?
+
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 3_000_000_000 } })
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    assert rows.len() == 1
+    assert rows[0].num_rows() == 1
+    match rows[0].column(0) {
+        .Primitive(p) => assert p.u32_at(0) == 3_000_000_000,
+        _ => assert false,
+    }
+
+    filters.clear()
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 1 } })
+    let (_, rows1) = decode_file_filtered_rows(bytes, filters)?
+    assert rows1.len() == 1
+    match rows1[0].column(0) {
+        .Primitive(p) => assert p.u32_at(0) == 1,
+        _ => assert false,
+    }
+
+    // UInt64 values above i64::MAX still compare unsigned.
+    let u64_schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("u", .UInt64, false)])
+    let ub = arrow.UInt64Builder.with_capacity(8)
+    ub.append(10)
+    ub.append(18_000_000_000_000_000_000)
+    let ubatch: arrow.RecordBatch = arrow.RecordBatch.new(u64_schema.clone(), [ub.finish()])?
+    let ubytes: Vec<u8> = encode(u64_schema, [ubatch])?
+    let ufilters: Vec<Filter> = []
+    ufilters.push(Filter { column: 0, op: .Gt, value: .Int { v: 9_000_000_000_000_000_000 } })
+    let (_, urows) = decode_file_filtered_rows(ubytes, ufilters)?
+    assert urows.len() == 1
+    assert urows[0].num_rows() == 1
+}
+
+test "unsigned multi-page column skips pages" {
+    let b = arrow.UInt32Builder.with_capacity(1000)
+    for i in 0..1000 {
+        b.append((i * 4_000_000).to_u32())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("u", .UInt32, false)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { max_page_rows: 128 })?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 500_000_000 } })
+    let mask: Vec<bool> = page_mask_for(bytes, meta, 0, filters[0])
+    assert mask.len() == 8
+    let kept_pages: u64 = 0
+    for m in mask {
+        if m {
+            kept_pages += 1
+        }
+    }
+    assert kept_pages == 1
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    assert rows.len() == 1
+    assert rows[0].num_rows() == 1
+    match rows[0].column(0) {
+        .Primitive(p) => assert p.u32_at(0) == 500_000_000,
+        _ => assert false,
+    }
+}
+
+test "boolean predicates filter and prune" {
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("flag", .Boolean, true)])
+    let t = arrow.BooleanBuilder.new()
+    t.append(true)
+    t.append(true)
+    let f = arrow.BooleanBuilder.new()
+    f.append(false)
+    f.append_null()
+    let b0: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [t.finish()])?
+    let b1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [f.finish()])?
+    let batches: Vec<arrow.RecordBatch> = [b0, b1]
+    let bytes: Vec<u8> = encode(schema, batches)?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let (_, nodes, _) = plan_schema(meta)?
+
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 0 } })
+    assert !row_group_may_match(bytes, meta, 0, nodes.view_of(), filters)
+    assert row_group_may_match(bytes, meta, 1, nodes.view_of(), filters)
+    let (_, false_rows) = decode_file_filtered_rows(bytes, filters)?
+    let total_f: u64 = 0
+    for r in false_rows {
+        total_f += r.num_rows()
+    }
+    assert total_f == 1
+
+    filters.clear()
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 1 } })
+    let (_, true_rows) = decode_file_filtered_rows(bytes, filters)?
+    let total_t: u64 = 0
+    for r in true_rows {
+        total_t += r.num_rows()
+    }
+    assert total_t == 2
+}

@@ -212,8 +212,43 @@ priv fn int96_to_ns(raw: [u8]) -> i64 {
     days.wrapping_mul(86_400_000_000_000).wrapping_add(nanos_of_day)
 }
 
+/// Signed/unsigned integer range match against a signed literal.
+priv fn int_match_unsigned(lo: u64, hi: u64, op: parquet.CmpOp, v: i64) -> bool {
+    if v < 0 {
+        match op {
+            .Eq => false,
+            .Ne => true,
+            .Lt => false,
+            .Le => false,
+            .Gt => true,
+            .Ge => true,
+        }
+    } else {
+        let u: u64 = v.to_u64()
+        match op {
+            .Eq => u >= lo && u <= hi,
+            .Ne => !(lo == hi && lo == u),
+            .Lt => lo < u,
+            .Le => lo <= u,
+            .Gt => hi > u,
+            .Ge => hi >= u,
+        }
+    }
+}
+
 /// Whether page `page` of a column index can match `pred`.
 pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred: parquet.Predicate) -> bool {
+    page_can_match_typed(ci, page, pt, false, pred)
+}
+
+/// Like `page_can_match`, treating integer bounds as unsigned when asked.
+pub fn page_can_match_typed(
+    ci: ColumnIndex,
+    page: u64,
+    pt: parquet.PhysicalType,
+    is_unsigned: bool,
+    pred: parquet.Predicate,
+) -> bool {
     if page >= ci.min_values.len() || page >= ci.max_values.len() {
         return true
     }
@@ -224,7 +259,19 @@ pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred
     let mx: [u8] = ci.max_values[page].view_of()
     match pred.value {
         .Int { v } => {
+            if pt == .Boolean && mn.len() == 1 && mx.len() == 1 {
+                // Boolean bounds are one byte: 0 for false, 1 for true.
+                return int_match(mn[0].to_i64(), mx[0].to_i64(), pred.op, v)
+            }
             if pt == .Int32 && mn.len() == 4 && mx.len() == 4 {
+                if is_unsigned {
+                    return int_match_unsigned(
+                        std.bytes.load_u32_le(mn, 0).to_u64(),
+                        std.bytes.load_u32_le(mx, 0).to_u64(),
+                        pred.op,
+                        v,
+                    )
+                }
                 return int_match(
                     std.bytes.load_i32_le(mn, 0).to_i64(),
                     std.bytes.load_i32_le(mx, 0).to_i64(),
@@ -233,6 +280,14 @@ pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred
                 )
             }
             if pt == .Int64 && mn.len() == 8 && mx.len() == 8 {
+                if is_unsigned {
+                    return int_match_unsigned(
+                        std.bytes.load_u64_le(mn, 0),
+                        std.bytes.load_u64_le(mx, 0),
+                        pred.op,
+                        v,
+                    )
+                }
                 return int_match(
                     std.bytes.load_i64_le(mn, 0),
                     std.bytes.load_i64_le(mx, 0),

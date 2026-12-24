@@ -68,8 +68,8 @@ pub fn write_demo(path: str, options: parquet.Options) -> u8 needs { std.sys.Fs,
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => {
-            std.sys.Stdio.eprintln("quiver: command failed\n")
+        e => {
+            dbg(e)
             1
         },
     }
@@ -102,8 +102,8 @@ pub fn convert(
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => {
-            std.sys.Stdio.eprintln("quiver: command failed\n")
+        e => {
+            dbg(e)
             1
         },
     }
@@ -119,8 +119,8 @@ pub fn ipc_to_parquet(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => {
-            std.sys.Stdio.eprintln("quiver: command failed\n")
+        e => {
+            dbg(e)
             1
         },
     }
@@ -136,7 +136,10 @@ pub fn dictionary_convert(in_path: str, out_path: str) -> u8 needs { std.sys.Fs 
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => 1,
+        e => {
+            dbg(e)
+            1
+        },
     }
 }
 
@@ -162,8 +165,8 @@ pub fn inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => {
-            std.sys.Stdio.eprintln("quiver: command failed\n")
+        e => {
+            dbg(e)
             1
         },
     }
@@ -174,7 +177,8 @@ priv fn parse_i64_opt(raw: str) -> Option<i64> {
     try {
         .Some(std.num.parse_i64(raw)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
     }
 }
 
@@ -183,7 +187,8 @@ priv fn parse_u64_opt(raw: str) -> Option<u64> {
     try {
         .Some(std.num.parse_u64(raw)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
     }
 }
 
@@ -192,7 +197,7 @@ priv fn parse_f64_opt(raw: str) -> Option<f64> {
     try {
         .Some(std.num.parse_f64(raw)?)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
 }
 
@@ -250,9 +255,12 @@ pub fn filter_file(
         let has_int: bool = false
         let has_float: bool = false
         let has_bytes: bool = false
+        let has_bool: bool = false
         for k in 0..leaf_count {
             let pt: parquet.PhysicalType = meta.row_groups[0].columns[leaf_start + k].phys_type
-            if pt == .Int32 || pt == .Int64 {
+            if pt == .Boolean {
+                has_bool = true
+            } else if pt == .Int32 || pt == .Int64 {
                 has_int = true
             } else if pt == .Float || pt == .Double {
                 has_float = true
@@ -262,6 +270,13 @@ pub fn filter_file(
         }
         let int_v: Option<i64> = parse_i64_opt(value_raw)
         let float_v: Option<f64> = parse_f64_opt(value_raw)
+        let bool_v: Option<bool> = if value_raw == "true" || value_raw == "1" {
+            .Some(true)
+        } else if value_raw == "false" || value_raw == "0" {
+            .Some(false)
+        } else {
+            .None
+        }
         let value: parquet.PredValue = if has_int && int_v is .Some(_) {
             match int_v {
                 .Some(x) => .Int { v: x },
@@ -270,6 +285,12 @@ pub fn filter_file(
         } else if has_float && float_v is .Some(_) {
             match float_v {
                 .Some(x) => .Float { v: x },
+                .None => return 1,
+            }
+        } else if has_bool && bool_v is .Some(_) {
+            // Boolean predicates use an Int literal: 0 is false, 1 is true.
+            match bool_v {
+                .Some(x) => .Int { v: if x { 1 } else { 0 } },
                 .None => return 1,
             }
         } else if has_bytes {
@@ -285,7 +306,10 @@ pub fn filter_file(
         0
     } catch {
         std.sys.IoError { .. } => 1,
-        _ => 1,
+        e => {
+            dbg(e)
+            1
+        },
     }
 }
 
@@ -301,7 +325,10 @@ pub fn loop_decode(path: str, iters_raw: str) -> u8 needs { std.sys.Fs } {
         }
         if acc == 0 { 1 } else { 0 }
     } catch {
-        _ => 1,
+        e => {
+            dbg(e)
+            1
+        },
     }
 }
 
@@ -318,7 +345,10 @@ pub fn loop_encode(path: str, iters_raw: str) -> u8 needs { std.sys.Fs } {
         }
         if acc == 0 { 1 } else { 0 }
     } catch {
-        _ => 1,
+        e => {
+            dbg(e)
+            1
+        },
     }
 }
 
@@ -364,6 +394,8 @@ pub fn main() -> u8 {
                 .Gzip
             } else if args[2] == "zstd" {
                 .Zstd
+            } else if args[2] == "lz4" {
+                .Lz4Raw
             } else {
                 .Uncompressed
             }
