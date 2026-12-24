@@ -1,5 +1,7 @@
 # Quiver
 
+[![CI](https://github.com/anilozdev/quiver/actions/workflows/ci.yml/badge.svg)](https://github.com/anilozdev/quiver/actions/workflows/ci.yml)
+
 Arrow and Parquet support for [Blood](https://blood-lang.org), the systems
 language with typed effects, ownership and a self-hosting compiler.
 
@@ -100,7 +102,7 @@ and bloom filters, then the decoded rows are filtered exactly.
 | Path | Contents |
 |---|---|
 | `lib.blood` | Package constants |
-| `main.blood` | Demo CLI (`write`, `convert`) |
+| `main.blood` | Demo CLI (`write`, `convert`, `ipc2parquet`, `inspect`, `filter`) |
 | `table.blood` | `quiver.Table` |
 | `error.blood` | `quiver.Error` |
 | `parquet/compact.blood` | Thrift compact-protocol writer |
@@ -123,8 +125,13 @@ The Blood toolchain is vendored under `.tools/blood` (not checked in):
 .tools/blood/blood test
 ```
 
-Dependencies (`arrow`, `parquet`) come from Blood's own package repository and
-are pinned in `package.lock`.
+Dependencies (`arrow`, `parquet`, `snappy`, `lz4`, `brotli`) come from Blood's
+own package repository and are pinned in `package.lock`. CI installs Blood
+0.0.20 with a SHA-256 check and runs `check` and `test`.
+
+## License
+
+MIT — see `LICENSE`.
 
 ## Known limits
 
