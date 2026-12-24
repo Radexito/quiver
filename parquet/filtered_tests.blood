@@ -388,3 +388,48 @@ test "nested filtered read handles list of struct filter columns" {
         assert ids[1] == 1501
     }
 }
+
+test "struct filter prunes row groups across multiple leaves" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/struct_groups.parquet")?
+        let meta: FileMetadata = read_file_metadata(data)?
+        let (_, nodes, _) = plan_schema(meta)?
+        assert meta.row_groups.len() == 3
+        assert nodes.len() == 2
+        assert nodes[1].leaf_count == 2
+
+        // pt (root column 1) holds x in 0..99 (rg 0), x in 1100..1199 (rg 1),
+        // and null (rg 2).
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 1150 } })
+        assert !row_group_may_match(data, meta, 0, nodes.view_of(), filters)
+        assert row_group_may_match(data, meta, 1, nodes.view_of(), filters)
+        assert !row_group_may_match(data, meta, 2, nodes.view_of(), filters)
+
+        // Pruned read equals the matching rows of a full scan.
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let ids: Vec<i64> = ids_of(rows)
+        assert ids.len() == 1
+        assert ids[0] == 150
+
+        // A string child leaf is also considered.
+        filters.clear()
+        filters.push(Filter { column: 1, op: .Eq, value: .Bytes { v: std.bytes.of_str("low") } })
+        assert row_group_may_match(data, meta, 0, nodes.view_of(), filters)
+        assert !row_group_may_match(data, meta, 1, nodes.view_of(), filters)
+        assert !row_group_may_match(data, meta, 2, nodes.view_of(), filters)
+        let (_, low_rows) = decode_file_filtered_rows(data, filters)?
+        let low_ids: Vec<i64> = ids_of(low_rows)
+        assert low_ids.len() == 100
+        assert low_ids[0] == 0 && low_ids[99] == 99
+
+        // A value that only exists in no row group prunes everything.
+        filters.clear()
+        filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 5000 } })
+        assert !row_group_may_match(data, meta, 0, nodes.view_of(), filters)
+        assert !row_group_may_match(data, meta, 1, nodes.view_of(), filters)
+        assert !row_group_may_match(data, meta, 2, nodes.view_of(), filters)
+        let (_, none) = decode_file_filtered_rows(data, filters)?
+        assert ids_of(none).len() == 0
+    }
+}

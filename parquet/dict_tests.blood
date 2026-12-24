@@ -97,3 +97,30 @@ test "dictionary read returns Arrow dictionary columns" {
         _ => assert false,
     }
 }
+
+test "parquet writer handles a single-valued dictionary" {
+    let s = arrow.StringBuilder.with_capacity(100, 400)
+    for i in 0..100 {
+        if i % 10 == 0 {
+            s.append_null()
+        } else {
+            s.append("same")?
+        }
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("s", .Utf8, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [s.finish()])?
+    let bytes: Vec<u8> = encode(schema.clone(), [batch])?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_page_offset is .Some(_)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Binary(a) => {
+            assert a.len() == 100
+            assert a.get_str(0)? == .None
+            assert a.get_str(1)? == .Some("same")
+            assert a.get_str(99)? == .Some("same")
+        },
+        _ => assert false,
+    }
+}

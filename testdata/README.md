@@ -124,3 +124,21 @@ pq.write_table(t, 'testdata/nested_multipage.parquet',
                data_page_version='1.0', data_page_size=1024,
                write_page_index=True)
 ```
+
+`struct_groups.parquet` has three row groups with a nullable struct column:
+rows 0..99 hold `{x: i, y: "low"}`, rows 100..199 hold `{x: 1000 + i, y: "high"}`
+and rows 200..299 are null structs. It checks multi-leaf row-group pruning:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+rows = [{'x': i, 'y': 'low'} for i in range(100)]
+rows += [{'x': 1000 + i, 'y': 'high'} for i in range(100, 200)]
+rows += [None] * 100
+t = pa.table({
+    'id': pa.array(range(300), pa.int64()),
+    'pt': pa.array(rows, pa.struct([('x', pa.int64()), ('y', pa.string())])),
+})
+pq.write_table(t, 'testdata/struct_groups.parquet', row_group_size=100,
+               use_dictionary=False, compression='NONE',
+               data_page_version='1.0', write_page_index=True)
+```

@@ -40,6 +40,9 @@ writes whole columns.
   - Optional split-block bloom filters (`Options { bloom_filter: true }`).
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
   List/Struct schemas.
+  - Row-group pruning via statistics, page indexes and bloom filters works
+    for root columns with one or many leaves; a filter on a nested column is
+    existential (any leaf under it may match).
   - Quiver's own footer parser (`read_file_metadata`).
   - Handles V1 and V2 data pages, PLAIN, dictionary, DELTA_BINARY_PACKED,
     DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT
@@ -81,8 +84,9 @@ blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 
 `convert` reads any flat or nested Parquet file and writes it back,
 `ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
-rows matching one column predicate (0-based column index, op one of
-`eq ne lt le gt ge`). Row groups are pruned first with statistics, page indexes
+rows matching one column predicate (0-based root column index, op one of
+`eq ne lt le gt ge`; the value is parsed as int, float or text from the leaf
+types under that column). Row groups are pruned first with statistics, page indexes
 and bloom filters, then the decoded rows are filtered exactly.
 
 ## Layout

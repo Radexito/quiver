@@ -1394,10 +1394,15 @@ priv fn bit_width(max: u64) -> u64 {
 /// Bit-pack values in groups of eight, prefixed by an RLE/bit-packed hybrid header.
 priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let groups: u64 = (values.len() + 7) / 8
-    if groups == 0 || width == 0 {
+    if values.len() == 0 {
         return out
     }
+    if width == 0 {
+        // Bit width 0: one RLE run, whose value takes zero bytes.
+        write_varint(mut out, values.len() << 1)
+        return out
+    }
+    let groups: u64 = (values.len() + 7) / 8
     write_varint(mut out, (groups << 1) | 1)
     let acc: u64 = 0
     let bits: u64 = 0

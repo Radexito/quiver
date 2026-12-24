@@ -608,56 +608,95 @@ priv fn empty_column_index() -> ColumnIndex {
     }
 }
 
-/// Whether a row group can contain a row matching every filter.
+/// Whether a predicate literal can ever match a leaf of this physical type.
+priv fn predicate_compatible(pt: parquet.PhysicalType, value: parquet.PredValue) -> bool {
+    match value {
+        .Int { .. } => pt == .Int32 || pt == .Int64,
+        .Float { .. } => pt == .Float || pt == .Double,
+        .Bytes { .. } => pt == .ByteArray || pt == .FixedLenByteArray,
+    }
+}
+
+/// Whether leaf `leaf_idx` of row group `rg` may hold a value matching `f`.
 ///
-/// Conservative: uses column statistics, page indexes and bloom filters,
-/// and keeps the group when a check cannot decide or fails.
-priv fn row_group_may_match(file: [u8], meta: FileMetadata, rg: u64, filters: Vec<Filter>) -> bool {
+/// Conservative: a check that cannot decide keeps the leaf.
+priv fn leaf_may_match(file: [u8], meta: FileMetadata, rg: u64, leaf_idx: u64, f: Filter) -> bool {
     let nrows: i64 = meta.row_groups[rg].num_rows
-    for f in filters {
-        if f.column >= meta.row_groups[rg].columns.len() {
-            continue
+    if leaf_idx >= meta.row_groups[rg].columns.len() {
+        return true
+    }
+    let cm: ColumnMeta = meta.row_groups[rg].columns[leaf_idx].clone()
+    let pt: parquet.PhysicalType = cm.phys_type
+    if !predicate_compatible(pt, f.value) {
+        return false
+    }
+    let pred = parquet.Predicate { col_index: leaf_idx, op: f.op, value: f.value.clone() }
+    if cm.has_min_max {
+        let ci = ColumnIndex {
+            null_pages: [cm.null_count is .Some(nc) && nc >= nrows],
+            min_values: [cm.min_value.clone()],
+            max_values: [cm.max_value.clone()],
+            boundary_order: 0,
+            null_counts: [],
         }
-        let cm: ColumnMeta = meta.row_groups[rg].columns[f.column].clone()
-        let pt: parquet.PhysicalType = cm.phys_type
-        let pred = parquet.Predicate { col_index: f.column, op: f.op, value: f.value.clone() }
-        if cm.has_min_max {
-            let ci = ColumnIndex {
-                null_pages: [cm.null_count is .Some(nc) && nc >= nrows],
-                min_values: [cm.min_value.clone()],
-                max_values: [cm.max_value.clone()],
-                boundary_order: 0,
-                null_counts: [],
-            }
-            if !page_can_match(ci, 0, pt, pred) {
-                return false
-            }
-        } else if cm.null_count is .Some(nc) && nc >= nrows {
+        if !page_can_match(ci, 0, pt, pred) {
             return false
         }
-        let pci: ColumnIndex = read_column_index(file, cm) ?? empty_column_index()
-        if pci.min_values.len() > 0 {
-            let any: bool = for pg in 0..pci.min_values.len() {
-                if page_can_match(pci, pg, pt, pred) {
-                    break true
-                }
-            } else {
-                false
+    } else if cm.null_count is .Some(nc) && nc >= nrows {
+        return false
+    }
+    let pci: ColumnIndex = read_column_index(file, cm) ?? empty_column_index()
+    if pci.min_values.len() > 0 {
+        let any: bool = for pg in 0..pci.min_values.len() {
+            if page_can_match(pci, pg, pt, pred) {
+                break true
             }
-            if !any {
-                return false
-            }
+        } else {
+            false
         }
-        if f.op == .Eq {
-            match read_bloom_filter(file, cm) ?? .None {
-                .Some(bf) => match predicate_bytes(f.value, pt) {
-                    .Some(lit) => if !bloom_can_match(bf, file, lit.view_of()) {
-                        return false
-                    },
-                    .None => {},
+        if !any {
+            return false
+        }
+    }
+    if f.op == .Eq {
+        match read_bloom_filter(file, cm) ?? .None {
+            .Some(bf) => match predicate_bytes(f.value, pt) {
+                .Some(lit) => if !bloom_can_match(bf, file, lit.view_of()) {
+                    return false
                 },
                 .None => {},
+            },
+            .None => {},
+        }
+    }
+    true
+}
+
+/// Whether a row group can contain a row matching every filter.
+///
+/// A filter on a root column is existential for nested columns: the group can
+/// match when any leaf under that column may match.
+priv fn row_group_may_match(
+    file: [u8],
+    meta: FileMetadata,
+    rg: u64,
+    nodes: [PlanNode],
+    filters: Vec<Filter>,
+) -> bool {
+    for f in filters {
+        if f.column >= nodes.len() {
+            continue
+        }
+        let node: PlanNode = nodes[f.column]
+        let any_leaf: bool = for k in 0..node.leaf_count {
+            if leaf_may_match(file, meta, rg, node.leaf_start + k, f) {
+                break true
             }
+        } else {
+            false
+        }
+        if !any_leaf {
+            return false
         }
     }
     true
@@ -672,7 +711,7 @@ pub fn decode_file_filtered(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, 
     let (schema, nodes, leaf_plans) = plan_schema(meta)?
     let batches: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
     for rg in 0..meta.row_groups.len() {
-        if row_group_may_match(file, meta, rg, filters) {
+        if row_group_may_match(file, meta, rg, nodes.view_of(), filters) {
             batches.push(move decode_row_group_nested(
                 file,
                 meta,
@@ -774,6 +813,8 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Int { v } {
                     mask[i] = mask[i] && match_int(f.op, p.i32_at(i).to_i64(), v)
+                } else {
+                    mask[i] = false
                 }
             },
             .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => for i in 0..p.len() {
@@ -781,6 +822,8 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Int { v } {
                     mask[i] = mask[i] && match_int(f.op, p.i64_at(i), v)
+                } else {
+                    mask[i] = false
                 }
             },
             .UInt32 => for i in 0..p.len() {
@@ -788,6 +831,8 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Int { v } {
                     mask[i] = mask[i] && match_uint(f.op, p.u32_at(i).to_u64(), v)
+                } else {
+                    mask[i] = false
                 }
             },
             .UInt64 => for i in 0..p.len() {
@@ -795,6 +840,8 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Int { v } {
                     mask[i] = mask[i] && match_uint(f.op, p.u64_at(i), v)
+                } else {
+                    mask[i] = false
                 }
             },
             .Float32 => for i in 0..p.len() {
@@ -802,6 +849,8 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Float { v } {
                     mask[i] = mask[i] && match_f64(f.op, p.f32_at(i).to_f64(), v)
+                } else {
+                    mask[i] = false
                 }
             },
             .Float64 => for i in 0..p.len() {
@@ -809,9 +858,13 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                     mask[i] = false
                 } else if f.value is .Float { v } {
                     mask[i] = mask[i] && match_f64(f.op, p.f64_at(i), v)
+                } else {
+                    mask[i] = false
                 }
             },
-            _ => {},
+            _ => for i in 0..p.len() {
+                mask[i] = false
+            },
         },
         .Binary(a) => for i in 0..a.len() {
             if !a.is_valid(i) {
@@ -1277,16 +1330,6 @@ priv fn filter_column_by_mask(arr: arrow.Array, mask: [bool]) -> arrow.Array fai
     }
 }
 
-/// Whether every root column maps to exactly one leaf.
-priv fn one_leaf_per_root(nodes: [PlanNode]) -> bool {
-    for n in nodes {
-        if n.leaf_count != 1 {
-            return false
-        }
-    }
-    true
-}
-
 /// Whether every leaf under `node` has the same page row ranges.
 priv fn node_pages_aligned(file: [u8], meta: FileMetadata, rg: u64, node: PlanNode, first: OffsetIndex) -> bool {
     for k in 1..node.leaf_count {
@@ -1592,7 +1635,7 @@ pub fn decode_file_filtered_rows(file: [u8], filters: Vec<Filter>) -> (arrow.Sch
     let (schema, nodes, leaf_plans) = plan_schema(meta)?
     let out: Vec<arrow.RecordBatch> = Vec.with_capacity(meta.row_groups.len())
     for rg in 0..meta.row_groups.len() {
-        if one_leaf_per_root(nodes.view_of()) && !row_group_may_match(file, meta, rg, filters) {
+        if !row_group_may_match(file, meta, rg, nodes.view_of(), filters) {
             continue
         }
         let mut_push: bool = false
