@@ -1,0 +1,104 @@
+namespace quiver.parquet
+
+test "parquet writer emits delta binary packed integers" {
+    let a = arrow.Int64Builder.new()
+    let b = arrow.Int32Builder.new()
+    for i in 0..100 {
+        a.append((1000 + i * 3).to_i64())
+        b.append((1000 + i * 3).to_i32())
+    }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("a", .Int64, false),
+        arrow.Field.new("b", .Int32, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [a.finish(), b.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .Delta })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.DeltaBinaryPacked)
+    assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.DeltaBinaryPacked)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.len() == 100
+            assert p.i64_at(0) == 1000
+            assert p.i64_at(99) == 1297
+        },
+        _ => assert false,
+    }
+    match batches[0].column(1) {
+        .Primitive(p) => {
+            assert p.len() == 100
+            assert p.i32_at(0) == 1000
+            assert p.i32_at(99) == 1297
+        },
+        _ => assert false,
+    }
+}
+
+test "parquet writer emits byte stream split floats" {
+    let f = arrow.Float64Builder.new()
+    let g = arrow.Float32Builder.with_capacity(64)
+    for i in 0..64 {
+        f.append(i.to_f64() * 0.25)
+        g.append(i.to_f32() * 0.5)
+    }
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("f", .Float64, false),
+        arrow.Field.new("g", .Float32, false),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [f.finish(), g.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .ByteStreamSplit })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.ByteStreamSplit)
+    assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.ByteStreamSplit)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.len() == 64
+            assert p.f64_at(0) == 0.0
+            assert p.f64_at(63) == 15.75
+        },
+        _ => assert false,
+    }
+    match batches[0].column(1) {
+        .Primitive(p) => {
+            assert p.len() == 64
+            assert p.f32_at(63) == 31.5
+        },
+        _ => assert false,
+    }
+}
+
+test "delta and byte stream split keep nulls and non-matching types" {
+    let a = arrow.Int64Builder.new()
+    a.append(5)
+    a.append_null()
+    a.append(9)
+    a.append(20)
+    let s = arrow.StringBuilder.new()
+    s.append("x")?
+    s.append("y")?
+    s.append_null()
+    s.append("z")?
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("a", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [a.finish(), s.finish()])?
+    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .Delta })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    // Strings are not integer leaves: they fall back to PLAIN.
+    assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.Plain)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            assert p.is_valid(0) && p.i64_at(0) == 5
+            assert !p.is_valid(1)
+            assert p.i64_at(2) == 9 && p.i64_at(3) == 20
+        },
+        _ => assert false,
+    }
+}

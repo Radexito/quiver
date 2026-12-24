@@ -170,3 +170,88 @@ pub fn decode_byte_stream_split(
         }
     }
 }
+
+/// Encode `count` values as Parquet DELTA_BINARY_PACKED.
+pub fn encode_delta_i64(values: [i64], count: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_varint(mut out, 128)
+    write_varint(mut out, 4)
+    write_varint(mut out, count)
+    if count == 0 {
+        return out
+    }
+    write_varint(mut out, zigzag(values[0]))
+    if count == 1 {
+        return out
+    }
+    let ndeltas: u64 = count - 1
+    let pos: u64 = 0
+    while pos < ndeltas {
+        let block_end: u64 = if pos + 128 < ndeltas { pos + 128 } else { ndeltas }
+        let first_delta: i64 = values[pos + 1] - values[pos]
+        let min_delta: i64 = first_delta
+        for k in pos + 1..block_end {
+            let delta: i64 = values[k + 1] - values[k]
+            if delta < min_delta {
+                min_delta = delta
+            }
+        }
+        write_varint(mut out, zigzag(min_delta))
+        let widths: [u8; 4] = [0, 0, 0, 0]
+        for mb in 0..4u64 {
+            let mb_start: u64 = pos + mb * 32
+            if mb_start >= block_end {
+                widths[mb] = 0
+                continue
+            }
+            let mb_end: u64 = if mb_start + 32 < block_end { mb_start + 32 } else { block_end }
+            let max_adj: u64 = 0
+            for k in mb_start..mb_end {
+                let adj: u64 = (values[k + 1] - values[k] - min_delta).to_u64()
+                if adj > max_adj {
+                    max_adj = adj
+                }
+            }
+            widths[mb] = bit_width(max_adj).to_u8()
+        }
+        for mb in 0..4u64 {
+            out.push_byte(widths[mb])
+        }
+        for mb in 0..4u64 {
+            let w: u64 = widths[mb].to_u64()
+            if w == 0 {
+                continue
+            }
+            let acc: u64 = 0
+            let bits: u64 = 0
+            for j in 0..32u64 {
+                let idx: u64 = pos + mb * 32 + j
+                let v: u64 = if idx < block_end {
+                    (values[idx + 1] - values[idx] - min_delta).to_u64()
+                } else {
+                    0
+                }
+                acc |= v << bits
+                bits += w
+                while bits >= 8 {
+                    out.push_byte(acc.to_u8())
+                    acc >>= 8
+                    bits -= 8
+                }
+            }
+        }
+        pos = block_end
+    }
+    out
+}
+
+/// Encode `count` values of `width` bytes as BYTE_STREAM_SPLIT.
+pub fn encode_byte_stream_split(src: [u8], count: u64, width: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * width)
+    for b in 0..width {
+        for i in 0..count {
+            out.push_byte(src[i * width + b])
+        }
+    }
+    out
+}

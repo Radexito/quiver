@@ -30,6 +30,9 @@ writes whole columns.
   - Arrow `Dictionary` columns become Parquet dictionary pages with
     RLE_DICTIONARY codes.
   - Low-cardinality plain columns are dictionary-encoded automatically.
+  - `Options { value_encoding: .Delta }` writes integer leaves as
+    DELTA_BINARY_PACKED and `Options { value_encoding: .ByteStreamSplit }`
+    writes float leaves as BYTE_STREAM_SPLIT (other leaves fall back to PLAIN).
   - Per-column statistics (min/max/null count) and `TYPE_DEFINED_ORDER`
     column orders, so readers can prune row groups.
   - Page indexes: a `ColumnIndex` (per-page min/max/null counts) and an
@@ -68,7 +71,8 @@ read back as equal tables. Fixtures live in `testdata/`.
 The package has a small demo entry:
 
 ```sh
-blood run -- write /tmp/quiver_demo.parquet [snappy]
+blood run -- write /tmp/quiver_demo.parquet [snappy|gzip|zstd] [v2] [delta|bss]
+blood run -- convert /tmp/in.parquet /tmp/out.parquet [int96] [v2] [nodict] [bloom] [multipage] [delta|bss]
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
 blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
 blood run -- inspect /tmp/out.parquet

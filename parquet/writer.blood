@@ -16,6 +16,16 @@ pub enum PageVersion {
     V2
 }
 
+/// Value encoding the writer emits for leaves.
+@derive(Copy, Eq, Show)
+pub enum ValueEncoding {
+    Plain
+    /// DELTA_BINARY_PACKED for integer leaves.
+    Delta
+    /// BYTE_STREAM_SPLIT for float leaves.
+    ByteStreamSplit
+}
+
 /// Whether low-cardinality columns are dictionary-encoded.
 @derive(Copy, Eq, Show)
 pub enum DictionaryMode {
@@ -33,6 +43,7 @@ pub struct Options {
     pub bloom_filter: bool = false
     /// Maximum rows per data page (0 keeps one page per column chunk).
     pub max_page_rows: u64 = 0
+    pub value_encoding: ValueEncoding = .Plain
 }
 
 /// Nanoseconds in one Julian day.
@@ -92,6 +103,7 @@ enum Emit {
 /// One written column chunk, kept until the footer is built.
 struct ChunkInfo {
     phys_type: parquet.PhysicalType
+    value_encoding: parquet.Encoding
     path: Vec<str>
     dict_offset: Option<u64>
     chunk_start: u64
@@ -108,6 +120,7 @@ struct ChunkInfo {
 fn ChunkInfo.new(spec: LeafSpec) -> ChunkInfo {
     ChunkInfo {
         phys_type: spec.phys_type,
+        value_encoding: .Plain,
         path: spec.path.clone(),
         dict_offset: .None,
         chunk_start: 0,
@@ -691,8 +704,17 @@ priv fn encode_row_group(
                     .None => {},
                 }
             }
-            if options.dictionary == .Auto && single_page {
+            if options.dictionary == .Auto && single_page && options.value_encoding == .Plain {
                 let _ = lw.try_dictionary(specs[leaf])
+            }
+            let value_enc: parquet.Encoding = if lw.dict_set && lw.dict_len > 0 {
+                .RleDictionary
+            } else if options.value_encoding == .Delta && (specs[leaf].phys_type == .Int32 || specs[leaf].phys_type == .Int64) {
+                .DeltaBinaryPacked
+            } else if options.value_encoding == .ByteStreamSplit && (specs[leaf].phys_type == .Float || specs[leaf].phys_type == .Double) {
+                .ByteStreamSplit
+            } else {
+                .Plain
             }
             if !wrote_dict && lw.dict_set && lw.dict_len > 0 {
                 let dict_uncomp: u64 = lw.dict_values.len()
@@ -708,9 +730,9 @@ priv fn encode_row_group(
                 infos[leaf].dict_offset = .Some(chunk_start)
                 wrote_dict = true
             }
-            let pages: EncodedPages = encode_pages(move lw, specs[leaf], options.page_version == .V2)
+            let pages: EncodedPages = encode_pages(move lw, specs[leaf], options.page_version == .V2, value_enc)
             let page_at: u64 = out.len()
-            let enc: parquet.Encoding = if pages.dict_len > 0 { .RleDictionary } else { .Plain }
+            let enc: parquet.Encoding = value_enc
             let page_rows: u64 = if p + 1 < infos[leaf].page_first_rows.len() {
                 infos[leaf].page_first_rows[p + 1] - infos[leaf].page_first_rows[p]
             } else {
@@ -749,6 +771,7 @@ priv fn encode_row_group(
                 out.push_bytes(data_comp)
                 total_uncompressed += dh.len().to_i64() + data_uncomp.to_i64()
             }
+            infos[leaf].value_encoding = value_enc
             infos[leaf].page_offsets.push(page_at)
             infos[leaf].page_sizes.push(out.len() - page_at)
             infos[leaf].page_entries.push(entries)
@@ -1412,7 +1435,7 @@ struct EncodedPages {
 ///
 /// V1 keeps levels and values together (levels length-prefixed). V2 splits
 /// them: levels are never compressed, values are compressed by the caller.
-priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPages {
+priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool, value_enc: parquet.Encoding) -> EncodedPages {
     let levels: std.bytes.Bytes = std.bytes.Bytes.new()
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     let rep_len: u64 = 0
@@ -1459,7 +1482,25 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool) -> EncodedPa
             num_nulls: num_nulls,
         }
     } else {
-        if spec.phys_type == .Boolean {
+        let nvalid: u64 = lw.entries - num_nulls
+        if value_enc == .DeltaBinaryPacked {
+            let ints: Vec<i64> = Vec.with_capacity(nvalid)
+            if spec.phys_type == .Int32 {
+                for i in 0..nvalid {
+                    ints.push(std.bytes.load_i32_le(lw.values.view_of(), i * 4).to_i64())
+                }
+            } else {
+                for i in 0..nvalid {
+                    ints.push(std.bytes.load_i64_le(lw.values.view_of(), i * 8))
+                }
+            }
+            let enc: std.bytes.Bytes = encode_delta_i64(ints.view_of(), nvalid)
+            body.push_bytes(enc.view_of())
+        } else if value_enc == .ByteStreamSplit {
+            let width: u64 = if spec.phys_type == .Float { 4 } else { 8 }
+            let enc: std.bytes.Bytes = encode_byte_stream_split(lw.values.view_of(), nvalid, width)
+            body.push_bytes(enc.view_of())
+        } else if spec.phys_type == .Boolean {
             body.push_bytes(lw.bool_bits.finish().view_of())
         } else {
             body.push_bytes(lw.values.view_of())
@@ -1838,10 +1879,12 @@ priv fn encode_column_chunk(
 ) -> std.bytes.Bytes {
     let cm = CompactWriter.new()
     cm.i32_field(1, physical_code(chunk.phys_type))
-    if chunk.dict_offset is .Some(_) {
+    if chunk.value_encoding == .RleDictionary {
         cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle), encoding_code(.RleDictionary)])
-    } else {
+    } else if chunk.value_encoding == .Plain {
         cm.i32_list_field(2, [encoding_code(.Plain), encoding_code(.Rle)])
+    } else {
+        cm.i32_list_field(2, [encoding_code(chunk.value_encoding), encoding_code(.Rle)])
     }
     cm.str_list_field(3, chunk.path.view_of())
     cm.i32_field(4, compression_code(compression))
