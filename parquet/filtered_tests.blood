@@ -213,3 +213,95 @@ test "multi-filter page skipping keeps every match" {
         _ => assert false,
     }
 }
+
+test "nested filtered read skips pages and keeps every matching row" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
+        let meta: FileMetadata = read_file_metadata(data)?
+        let (schema, nodes, _) = plan_schema(meta)?
+        assert all_flat_or_list(nodes.view_of())
+        // Filter column 1 is the List<Int64> column xs.
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 1500 } })
+        let mask: Vec<bool> = page_mask_for(data, meta, 0, filters[0])
+        assert mask.len() > 2
+        let kept_pages: u64 = 0
+        for m in mask {
+            if m {
+                kept_pages += 1
+            }
+        }
+        assert kept_pages < mask.len()
+
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let matched_ids: Vec<i64> = []
+        for b in rows {
+            match b.column(0) {
+                .Primitive(p) => for i in 0..p.len() {
+                    matched_ids.push(p.i64_at(i))
+                },
+                _ => assert false,
+            }
+        }
+        // Row 1499 is [1499, 1500]; row 1500 is null (1500 % 10 == 0).
+        assert matched_ids.len() == 1
+        assert matched_ids[0] == 1499
+
+        // A full read confirms these are all the rows whose list contains 1500.
+        let (_, full) = decode_file(data)?
+        let want: Vec<i64> = []
+        for b in full {
+            let ids: view arrow.Array = b.column(0)
+            match ids {
+                .Primitive(p) => for i in 0..p.len() {
+                    match b.column(1) {
+                        .List(l) => {
+                            let (from, to) = l.value_range(i)
+                            match l.values() {
+                                .Primitive(v) => {
+                                    let hit: bool = for k in from..to {
+                                        if v.i64_at(k) == 1500 {
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if hit {
+                                        want.push(p.i64_at(i))
+                                    }
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        }
+        assert want.len() == matched_ids.len()
+        for k in 0..want.len() {
+            assert want[k] == matched_ids[k]
+        }
+    }
+}
+
+test "nested schema filters on a flat column too" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 1500 } })
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let ids: Vec<i64> = []
+        for b in rows {
+            match b.column(0) {
+                .Primitive(p) => for i in 0..p.len() {
+                    ids.push(p.i64_at(i))
+                },
+                _ => assert false,
+            }
+        }
+        assert ids.len() == 1
+        assert ids[0] == 1500
+    }
+}

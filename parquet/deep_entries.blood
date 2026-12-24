@@ -22,6 +22,7 @@ priv fn decode_entries(
     codec: parquet.CompressionCodec,
     mut level_scratch: Vec<u32>,
     page_mask: [bool],
+    value_mask: [bool],
 ) -> LeafData fails { quiver.Error } {
     let keep_defs: bool = !plan.direct
     let pt: parquet.PhysicalType = plan.phys_type
@@ -79,7 +80,8 @@ priv fn decode_entries(
         if nvals == 0 || nvals > total_values - seen {
             fail .InvalidPage
         }
-        let keep_page: bool = page_mask.is_empty() || (page_idx < page_mask.len() && page_mask[page_idx])
+        let this_page: u64 = page_idx
+        let keep_page: bool = page_mask.is_empty() || (this_page < page_mask.len() && page_mask[this_page])
         page_idx += 1
         if !keep_page {
             seen += nvals

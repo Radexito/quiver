@@ -553,3 +553,50 @@ pub fn bench_decode_list_struct(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+
+pub fn bench_decode_nested_multipage_full(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match nested_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let file: Vec<u8> = quiver.parquet.encode_with(
+        schema,
+        batches,
+        quiver.parquet.Options { max_page_rows: 128 },
+    ) ?? []
+    if file.len() == 0 {
+        return 0
+    }
+    b.set_bytes_per_iter(file.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, decoded) = quiver.parquet.decode_file(file) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(decoded.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_decode_nested_multipage_filtered(mut b: std.perf.Bencher) -> u64 {
+    let (schema, batches) = match nested_input(20_000) {
+        .Some(x) => x,
+        .None => return 0,
+    }
+    let file: Vec<u8> = quiver.parquet.encode_with(
+        schema,
+        batches,
+        quiver.parquet.Options { max_page_rows: 128 },
+    ) ?? []
+    if file.len() == 0 {
+        return 0
+    }
+    let filters: Vec<quiver.parquet.Filter> = []
+    filters.push(quiver.parquet.Filter { column: 0, op: .Eq, value: .Int { v: 1500 } })
+    b.set_bytes_per_iter(file.len())
+    let acc: u64 = 0
+    while b.step() {
+        let (_, rows) = quiver.parquet.decode_file_filtered_rows(file, filters) ?? (arrow.Schema.new([]), [])
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc.black_box()
+}

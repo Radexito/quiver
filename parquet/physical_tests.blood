@@ -70,7 +70,7 @@ test "v1 legacy bit packed definition levels decode" {
     chunk.push_bytes(body.view_of())
     let plan = LeafPlan { max_def: 1, max_rep: 0, phys_type: .Int64, type_length: 0, direct: false }
     let scratch: Vec<u32> = []
-    let ld: LeafData = decode_entries(chunk.view_of(), 3, plan, .Uncompressed, mut scratch, [])?
+    let ld: LeafData = decode_entries(chunk.view_of(), 3, plan, .Uncompressed, mut scratch, [], [])?
     assert ld.defs.len() == 3
     assert ld.defs.at(0) == 1 && ld.defs.at(1) == 0 && ld.defs.at(2) == 1
     // One value slot per entry: the null row keeps a zero placeholder.

@@ -514,7 +514,7 @@ priv fn decode_row_group_nested(
         if total_values > MAX_CHUNK_VALUES {
             fail .InvalidPage
         }
-        let ld: LeafData = decode_entries(chunk, total_values, leaf_plans[c], cm.codec, mut level_scratch, [])?
+        let ld: LeafData = decode_entries(chunk, total_values, leaf_plans[c], cm.codec, mut level_scratch, [], [])?
         let sel: IndexSel = IndexSel.identity(ld.entries)
         all.push(move sel)
         leaves.push(move ld)
@@ -686,6 +686,61 @@ pub fn decode_file_filtered(file: [u8], filters: Vec<Filter>) -> (arrow.Schema, 
     (schema, move batches)
 }
 
+/// Whether element `k` of a primitive/binary array matches `f`.
+priv fn element_matches(arr: arrow.Array, k: u64, f: Filter) -> bool {
+    match arr {
+        .Primitive(p) => {
+            if !p.is_valid(k) {
+                return false
+            }
+            match p.data_type() {
+                .Int32 | .Date32 | .Time32 { .. } => if f.value is .Int { v } {
+                    match_int(f.op, p.i32_at(k).to_i64(), v)
+                } else {
+                    false
+                },
+                .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => if f.value is .Int { v } {
+                    match_int(f.op, p.i64_at(k), v)
+                } else {
+                    false
+                },
+                .UInt32 => if f.value is .Int { v } {
+                    match_uint(f.op, p.u32_at(k).to_u64(), v)
+                } else {
+                    false
+                },
+                .UInt64 => if f.value is .Int { v } {
+                    match_uint(f.op, p.u64_at(k), v)
+                } else {
+                    false
+                },
+                .Float32 => if f.value is .Float { v } {
+                    match_f64(f.op, p.f32_at(k).to_f64(), v)
+                } else {
+                    false
+                },
+                .Float64 => if f.value is .Float { v } {
+                    match_f64(f.op, p.f64_at(k), v)
+                } else {
+                    false
+                },
+                _ => false,
+            }
+        },
+        .Binary(a) => {
+            if !a.is_valid(k) {
+                return false
+            }
+            if f.value is .Bytes { v } {
+                match_bytes(f.op, a.bytes_at(k), v)
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
 /// Apply one predicate to a row mask; unsupported types leave it untouched.
 priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
     match arr {
@@ -739,6 +794,28 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                 mask[i] = false
             } else if f.value is .Bytes { v } {
                 mask[i] = mask[i] && match_bytes(f.op, a.bytes_at(i), v)
+            }
+        },
+        .List(a) => {
+            // Existential: a list row matches when any element matches.
+            let child: view arrow.Array = a.values()
+            for row in 0..a.len() {
+                if !mask[row] {
+                    continue
+                }
+                if !a.is_valid(row) {
+                    mask[row] = false
+                    continue
+                }
+                let (from, to) = a.value_range(row)
+                let hit: bool = for k in from..to {
+                    if element_matches(child, k, f) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                mask[row] = hit
             }
         },
         _ => {},
@@ -810,20 +887,21 @@ priv fn filter_batch_rows(batch: arrow.RecordBatch, filters: Vec<Filter>) -> arr
             apply_filter(batch.column(f.column), f, mut mask)
         }
     }
-    let builder = arrow.BooleanBuilder.with_capacity(mask.len())
+    let cols: Vec<arrow.Array> = Vec.with_capacity(batch.num_columns())
+    let kept: u64 = 0
     for m in mask {
-        builder.append(m)
+        if m {
+            kept += 1
+        }
     }
-    let mask_arr: arrow.Array = builder.finish()
-    let mask_bool: arrow.BooleanArray = match mask_arr {
-        .Boolean(a) => a,
-        _ => fail .InvalidPage,
+    for c in 0..batch.num_columns() {
+        let col: arrow.Array = batch.column(c).to_owned()
+        cols.push(move filter_column_by_mask(col, mask)?)
     }
-    let mask_view = mask_bool.view()
     try {
-        arrow.filter_batch(batch, mask_view)?
+        arrow.RecordBatch.with_row_count(batch.schema().to_owned(), cols, kept)?
     } catch {
-        _ => fail .InvalidPage,
+        _ => fail .RowCountMismatch,
     }
 }
 
@@ -936,6 +1014,7 @@ priv fn decode_row_group_flat_filtered(
             cm_f.codec,
             mut level_scratch,
             page_mask,
+            [],
         )?
         let compact: arrow.Array = build_flat_leaf(nodes[column], move fld, leaf_plans[column].phys_type)?
         if compact.len() != selected.len() {
@@ -989,6 +1068,7 @@ priv fn decode_row_group_flat_filtered(
                     cm.codec,
                     mut level_scratch,
                     [],
+                    [],
                 )?
                 let full: arrow.Array = build_flat_leaf(nodes[c], move ld, leaf_plans[c].phys_type)?
                 let filtered: arrow.Array = try {
@@ -1007,6 +1087,300 @@ priv fn decode_row_group_flat_filtered(
     }
 }
 
+/// Filter a List of primitives by a row mask.
+priv fn filter_list_primitive(l: arrow.ListArray, mask: [bool]) -> arrow.ListArray fails { quiver.Error } {
+    if mask.len() != l.len() {
+        fail .InvalidPage
+    }
+    let child_mask: Vec<bool> = []
+    for row in 0..l.len() {
+        let (from, to) = l.value_range(row)
+        for _ in from..to {
+            child_mask.push(mask[row])
+        }
+    }
+    let child_builder = arrow.BooleanBuilder.with_capacity(child_mask.len())
+    for m in child_mask {
+        child_builder.append(m)
+    }
+    let child_mask_arr: arrow.BooleanArray = match child_builder.finish() {
+        .Boolean(x) => x,
+        _ => fail .InvalidPage,
+    }
+    let child_view = child_mask_arr.view()
+    let child: view arrow.Array = l.values()
+    let new_child: arrow.Array = try {
+        arrow.filter_array(child, child_view)?
+    } catch {
+        _ => fail .UnsupportedType,
+    }
+    let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity((l.len() + 1) * 4)
+    offsets.push_u32_le(0)
+    let elems: u64 = 0
+    for row in 0..l.len() {
+        if mask[row] {
+            let (from, to) = l.value_range(row)
+            elems += to - from
+            offsets.push_u32_le(elems.to_u32())
+        }
+    }
+    let nulls: arrow.NullBuffer = if l.null_count() == 0 {
+        arrow.NullBuffer.none(mask.len())
+    } else {
+        let sink = BitSink.with_capacity((mask.len() + 7) / 8)
+        let kept: u64 = 0
+        let null_count: u64 = 0
+        for row in 0..l.len() {
+            if mask[row] {
+                kept += 1
+                let ok: bool = l.is_valid(row)
+                sink.push(ok)
+                if !ok {
+                    null_count += 1
+                }
+            }
+        }
+        if null_count == 0 {
+            arrow.NullBuffer.none(kept)
+        } else {
+            try {
+                arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(sink.finish()), 0, kept)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+        }
+    }
+    let kept_rows: u64 = 0
+    for m in mask {
+        if m {
+            kept_rows += 1
+        }
+    }
+    let item_field: arrow.Field = l.item_field().to_owned()
+    try {
+        arrow.ListArray.from_parts(
+            item_field,
+            l.is_large(),
+            arrow.Buffer.from_bytes(offsets),
+            new_child,
+            nulls,
+            0,
+            kept_rows,
+        )?
+    } catch {
+        _ => fail .InvalidPage,
+    }
+}
+
+/// Filter any column array by a row mask (leaves and lists of primitives).
+priv fn filter_column_by_mask(arr: arrow.Array, mask: [bool]) -> arrow.Array fails { quiver.Error } {
+    match arr {
+        .List(l) => arrow.Array.List(filter_list_primitive(l, mask)?),
+        .Struct(st) => {
+            if mask.len() != st.len() {
+                fail .InvalidPage
+            }
+            let fields: Vec<arrow.Field> = Vec.with_capacity(st.num_fields())
+            let cols: Vec<arrow.Array> = Vec.with_capacity(st.num_fields())
+            for i in 0..st.num_fields() {
+                fields.push(st.fields()[i].clone())
+                let child: arrow.Array = st.column(i).to_owned()
+                cols.push(move filter_column_by_mask(child, mask)?)
+            }
+            let kept: u64 = 0
+            for m in mask {
+                if m {
+                    kept += 1
+                }
+            }
+            let nulls: arrow.NullBuffer = if st.null_count() == 0 {
+                arrow.NullBuffer.none(kept)
+            } else {
+                let sink = BitSink.with_capacity((kept + 7) / 8)
+                let null_count: u64 = 0
+                for row in 0..st.len() {
+                    if mask[row] {
+                        let ok: bool = st.is_valid(row)
+                        sink.push(ok)
+                        if !ok {
+                            null_count += 1
+                        }
+                    }
+                }
+                if null_count == 0 {
+                    arrow.NullBuffer.none(kept)
+                } else {
+                    try {
+                        arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(sink.finish()), 0, kept)?
+                    } catch {
+                        _ => fail .InvalidPage,
+                    }
+                }
+            }
+            let sa: arrow.StructArray = try {
+                arrow.StructArray.from_parts(fields, cols, nulls, kept)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.Struct(sa)
+        },
+        .Primitive(_) | .Binary(_) | .Boolean(_) | .Null(_) => {
+            let builder = arrow.BooleanBuilder.with_capacity(mask.len())
+            for m in mask {
+                builder.append(m)
+            }
+            let mask_arr: arrow.BooleanArray = match builder.finish() {
+                .Boolean(x) => x,
+                _ => fail .InvalidPage,
+            }
+            let mask_view = mask_arr.view()
+            try {
+                arrow.filter_array(arr, mask_view)?
+            } catch {
+                _ => fail .UnsupportedType,
+            }
+        },
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Whether every top-level node is a leaf or a list of leaves.
+priv fn all_flat_or_list(nodes: [PlanNode]) -> bool {
+    for n in nodes {
+        match n.kind {
+            .Leaf { .. } => {},
+            .List { item } => match item[0].kind {
+                .Leaf { .. } => {},
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Decode one row group for a single filter on a flat or list-of-primitive
+/// schema, decoding the filter column only on kept pages.
+///
+/// Returns Nones when no row matches.
+priv fn decode_row_group_nested_filtered(
+    file: [u8],
+    meta: FileMetadata,
+    rg: u64,
+    move schema: arrow.Schema,
+    nodes: [PlanNode],
+    leaf_plans: [LeafPlan],
+    f: Filter,
+    page_mask: [bool],
+) -> Option<arrow.RecordBatch> fails { quiver.Error } {
+    let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
+    let column: u64 = f.column
+    let cm_f: ColumnMeta = meta.row_groups[rg].columns[column].clone()
+    let oi: OffsetIndex = read_offset_index(file, cm_f)?
+    if oi.page_locations.len() != page_mask.len() {
+        fail .InvalidPage
+    }
+    let selected: Vec<u64> = []
+    for p in 0..page_mask.len() {
+        if page_mask[p] {
+            let from: u64 = oi.page_locations[p].first_row_index.to_u64()
+            let to: u64 = if p + 1 < oi.page_locations.len() {
+                oi.page_locations[p + 1].first_row_index.to_u64()
+            } else {
+                nrows
+            }
+            for row in from..to {
+                selected.push(row)
+            }
+        }
+    }
+    let level_scratch: Vec<u32> = []
+    let fld: LeafData = decode_entries(
+        chunk_bytes(file, cm_f)?,
+        cm_f.num_values.to_u64(),
+        leaf_plans[column],
+        cm_f.codec,
+        mut level_scratch,
+        page_mask,
+        [],
+    )?
+    let compact: arrow.Array = if leaf_plans[column].max_rep == 0 {
+        build_flat_leaf(nodes[column], move fld, leaf_plans[column].phys_type)?
+    } else {
+        let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
+        for c in 0..leaf_plans.len() {
+            leaves.push(move LeafData.empty())
+        }
+        let entry_count: u64 = fld.entries
+        leaves[column] = move fld
+        let indices: Vec<IndexSel> = []
+        indices.push(IndexSel.identity(entry_count))
+        let starts: Vec<u64> = []
+        assemble_node(nodes[column], mut leaves, mut indices, selected.len(), 0, mut starts)?
+    }
+    if compact.len() != selected.len() {
+        fail .InvalidPage
+    }
+    let local: Vec<bool> = []
+    for _ in 0..selected.len() {
+        local.push(true)
+    }
+    apply_filter(compact, f, mut local)
+    let kept: u64 = 0
+    for k in 0..selected.len() {
+        if local[k] {
+            kept += 1
+        }
+    }
+    let absolute: Vec<bool> = []
+    for _ in 0..nrows {
+        absolute.push(false)
+    }
+    for k in 0..selected.len() {
+        if local[k] {
+            absolute[selected[k]] = true
+        }
+    }
+    let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())
+    for c in 0..nodes.len() {
+        if c == column {
+            cols.push(move filter_column_by_mask(compact.clone(), local)?)
+        } else {
+            let cm: ColumnMeta = meta.row_groups[rg].columns[c].clone()
+            let ld: LeafData = decode_entries(
+                chunk_bytes(file, cm)?,
+                cm.num_values.to_u64(),
+                leaf_plans[c],
+                cm.codec,
+                mut level_scratch,
+                [],
+                [],
+            )?
+            let full: arrow.Array = if leaf_plans[c].max_rep == 0 {
+                build_flat_leaf(nodes[c], move ld, leaf_plans[c].phys_type)?
+            } else {
+                let leaves: Vec<LeafData> = Vec.with_capacity(leaf_plans.len())
+                for d in 0..leaf_plans.len() {
+                    leaves.push(move LeafData.empty())
+                }
+                let entry_count: u64 = ld.entries
+                leaves[c] = move ld
+                let indices: Vec<IndexSel> = []
+                indices.push(IndexSel.identity(entry_count))
+                let starts: Vec<u64> = []
+                assemble_node(nodes[c], mut leaves, mut indices, nrows, 0, mut starts)?
+            }
+            cols.push(move filter_column_by_mask(full, absolute)?)
+        }
+    }
+    let batch: arrow.RecordBatch = try {
+        arrow.RecordBatch.with_row_count(schema, cols, kept)?
+    } catch {
+        _ => fail .RowCountMismatch,
+    }
+    .Some(move batch)
+}
+
 /// Read a Parquet file and keep exactly the rows matching every filter.
 ///
 /// Row groups are pruned first with statistics, page indexes and bloom
@@ -1020,33 +1394,55 @@ pub fn decode_file_filtered_rows(file: [u8], filters: Vec<Filter>) -> (arrow.Sch
         if !row_group_may_match(file, meta, rg, filters) {
             continue
         }
-        let batch: arrow.RecordBatch = if filters.len() >= 1 && all_flat(nodes.view_of()) {
-            let skippable: bool = for f in filters {
-                if page_mask_for(file, meta, rg, f).is_empty() {
-                    break false
-                }
-            } else {
-                true
-            }
-            if skippable {
-                decode_row_group_flat_filtered(
+        let mut_push: bool = false
+        if filters.len() == 1 && all_flat_or_list(nodes.view_of()) && filters[0].column < nodes.len() {
+            let mask: Vec<bool> = page_mask_for(file, meta, rg, filters[0])
+            if !mask.is_empty() {
+                match decode_row_group_nested_filtered(
                     file,
                     meta,
                     rg,
                     schema.clone(),
                     nodes.view_of(),
                     leaf_plans.view_of(),
-                    filters,
-                )?
+                    filters[0],
+                    mask,
+                )? {
+                    .Some(b) => out.push(move b),
+                    .None => {},
+                }
+                mut_push = true
+            }
+        }
+        if !mut_push {
+            let batch: arrow.RecordBatch = if filters.len() >= 1 && all_flat(nodes.view_of()) {
+                let skippable: bool = for f in filters {
+                    if page_mask_for(file, meta, rg, f).is_empty() {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if skippable {
+                    decode_row_group_flat_filtered(
+                        file,
+                        meta,
+                        rg,
+                        schema.clone(),
+                        nodes.view_of(),
+                        leaf_plans.view_of(),
+                        filters,
+                    )?
+                } else {
+                    decode_row_group_nested(file, meta, rg, schema.clone(), nodes.view_of(), leaf_plans.view_of())?
+                }
             } else {
                 decode_row_group_nested(file, meta, rg, schema.clone(), nodes.view_of(), leaf_plans.view_of())?
             }
-        } else {
-            decode_row_group_nested(file, meta, rg, schema.clone(), nodes.view_of(), leaf_plans.view_of())?
-        }
-        let kept: arrow.RecordBatch = filter_batch_rows(batch, filters)?
-        if kept.num_rows() > 0 {
-            out.push(move kept)
+            let kept: arrow.RecordBatch = filter_batch_rows(batch, filters)?
+            if kept.num_rows() > 0 {
+                out.push(move kept)
+            }
         }
     }
     (schema, move out)

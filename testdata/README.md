@@ -98,3 +98,22 @@ pq.write_table(t, 'testdata/multipage.parquet', use_dictionary=False,
                compression='NONE', data_page_version='1.0',
                data_page_size=1024, write_page_index=True)
 ```
+
+`nested_multipage.parquet` is a 2,000-row file with a flat `id`, a nullable
+`xs: list<int64>` and a `label: string`, written with small data pages and page
+indexes so page skipping can be checked on a nested column:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+n = 2000
+xs = [None if i % 10 == 0 else ([] if i % 10 == 1 else [i, i + 1]) for i in range(n)]
+t = pa.table({
+    'id': pa.array(range(n), pa.int64()),
+    'xs': pa.array(xs, pa.list_(pa.int64())),
+    'label': pa.array([f'row-{i % 7}' for i in range(n)], pa.string()),
+})
+pq.write_table(t, 'testdata/nested_multipage.parquet',
+               use_dictionary=False, compression='NONE',
+               data_page_version='1.0', data_page_size=1024,
+               write_page_index=True)
+```
