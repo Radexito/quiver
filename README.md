@@ -17,7 +17,7 @@ writes whole columns.
 Add Quiver to a Blood package with its pinned release tag:
 
 ```sh
-blood pkg add github:anilozdev/quiver@v0.1.1
+blood pkg add github:anilozdev/quiver@v0.1.2
 ```
 
 Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
@@ -42,7 +42,8 @@ Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
     `LogicalType`). Date64 is written as DATE days, second-unit times are
     scaled to milliseconds.
   - Nested `List` and `Struct` columns, with full repetition/definition
-    levels (Dremel shredding).
+    levels (Dremel shredding). Arrow `List<Struct<key, value>>` columns are
+    written with Parquet's `MAP` logical type.
   - Arrow `Dictionary` columns become Parquet dictionary pages with
     RLE_DICTIONARY codes.
   - Low-cardinality plain columns are dictionary-encoded automatically.
@@ -59,7 +60,8 @@ Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
     `OffsetIndex` (page locations), recorded in the footer.
   - Optional split-block bloom filters (`Options { bloom_filter: true }`).
 - `quiver.parquet.decode_file`: Parquet to Arrow for flat or nested
-  List/Struct schemas.
+  List/Struct schemas, including Parquet `MAP` (both 2-level and 3-level
+  layouts) as `List<Struct<key, value>>`.
   - Row-group pruning via statistics, page indexes and bloom filters works
     for root columns with one or many leaves; a filter on a nested column is
     existential (any leaf under it may match).
@@ -162,5 +164,7 @@ MIT — see `LICENSE`.
   `decode_file_dictionary` rebuilds Arrow Dictionary arrays for flat and nested
   `List`/`Struct` leaves whose column chunks had a dictionary page (Parquet has
   no Arrow dictionary logical type to restore exactly).
-- Nested columns cover List and Struct; there is no Map or Union in Blood's
-  `arrow` package.
+- Parquet `MAP` columns are read and written with the `MAP` logical annotation,
+  but represented in Arrow as `List<Struct<key, value>>` (both fields nullable
+  to hold empty/null map slots), since Blood's `arrow` package has no native
+  `MapArray`. Parquet has no Union type at all.

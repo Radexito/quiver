@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2
+
+- Read and write Parquet `MAP` columns (2-level and 3-level layouts) with the
+  `MAP` converted/logical type annotation; Arrow representation is
+  `List<Struct<key, value>>` until Blood's `arrow` package gains a native
+  `MapArray`.
+- Add `testdata/map.parquet` and `parquet/map_tests.blood` covering null/empty
+  maps, null values, nested maps, filters and dictionary reconstruction.
+- Clarify README: Parquet has no Union type.
+
 ## 0.1.1
 
 - `decode_file_dictionary` (and the CLI `dict` command) now rebuild Arrow

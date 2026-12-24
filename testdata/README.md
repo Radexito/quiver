@@ -171,3 +171,25 @@ t = pa.table({
 pq.write_table(t, 'testdata/nested_dict.parquet', use_dictionary=True,
                compression='NONE')
 ```
+
+`map.parquet` has an `id: int64`, a `m: map<string, int64>` (with null, empty,
+null-value and repeated-key entries) and a `nested: struct<m: map<string, int64>>`,
+written by pyarrow. Quiver represents Parquet MAP columns in Arrow as
+`List<Struct<key, value>>` and restores the `MAP` annotation on write:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+mt = pa.map_(pa.string(), pa.int64())
+t = pa.table({
+    'id': pa.array([0, 1, 2, 3, 4, 5], pa.int64()),
+    'm': pa.array([
+        [('a', 1), ('b', None)], [], None, [('c', 3)],
+        [('a', 10), ('d', 40)], [('e', None)],
+    ], type=mt),
+    'nested': pa.array([
+        {'m': [('x', 1)]}, None, {'m': []}, {'m': [('y', 2), ('z', 3)]},
+        {'m': None}, {'m': [('x', 9)]},
+    ], pa.struct([('m', mt)])),
+})
+pq.write_table(t, 'testdata/map.parquet', compression='NONE')
+```

@@ -217,7 +217,83 @@ priv fn build_plan_node(
                 },
                 .None => 0,
             }
-            if converted is .Some(ct) && ct == 3 {
+            let is_map: bool = elems[at].is_map || converted_is(converted, 1)
+            if is_map {
+                // MAP is represented in Arrow as List<Struct<key, value>>.
+                // Both 3-level (repeated key_value -> struct key/value) and
+                // 2-level (repeated group -> key/value) layouts are accepted.
+                if kid_count != 1 || idx >= elems.len() {
+                    fail .UnsupportedSchema
+                }
+                let repeated: parquet.RepetitionType = match elems[idx].repetition {
+                    .Some(r) => r,
+                    .None => .Required,
+                }
+                if repeated != .Repeated || elems[idx].phys_type is .Some(_) {
+                    fail .UnsupportedSchema
+                }
+                let kv_kids: u64 = match elems[idx].num_children {
+                    .Some(c) => if c < 0 { fail .InvalidThrift } else { c.to_u64() },
+                    .None => 0,
+                }
+                idx += 1
+                let entry_def: u64 = def + 1
+                if kv_kids == 2 {
+                    // 2-level: repeated group holds key and value directly.
+                } else if kv_kids == 1 && idx < elems.len() {
+                    // 3-level: repeated key_value holds one struct child.
+                    let inner_rep: parquet.RepetitionType = match elems[idx].repetition {
+                        .Some(r) => r,
+                        .None => .Required,
+                    }
+                    if inner_rep == .Repeated || elems[idx].phys_type is .Some(_) {
+                        fail .UnsupportedSchema
+                    }
+                    idx += 1
+                    entry_def += 1
+                } else {
+                    fail .UnsupportedSchema
+                }
+                let entry_rep: u64 = rep_base + 1
+                let key_node: PlanNode = build_plan_node(elems, mut idx, entry_def, entry_rep, true, mut next_leaf, mut leaf_plans)?
+                let val_node: PlanNode = build_plan_node(elems, mut idx, entry_def, entry_rep, true, mut next_leaf, mut leaf_plans)?
+                // Null/empty map positions produce nulls in both children;
+                // relax the required Parquet key in the Arrow representation.
+                let key_node: PlanNode = PlanNode {
+                    field: arrow.Field.new(key_node.field.name, key_node.field.data_type.clone(), true),
+                    def_level: key_node.def_level,
+                    rep_depth: key_node.rep_depth,
+                    leaf_start: key_node.leaf_start,
+                    leaf_count: key_node.leaf_count,
+                    kind: key_node.kind,
+                }
+                let kids: Vec<PlanNode> = [move key_node, move val_node]
+                let fields: Vec<arrow.Field> = []
+                let leaf_count: u64 = 0
+                for k in kids {
+                    fields.push(k.field.clone())
+                    leaf_count += k.leaf_count
+                }
+                let entry: PlanNode = PlanNode {
+                    field: arrow.Field.new("key_value", .Struct { fields: move fields }, false),
+                    def_level: entry_def,
+                    rep_depth: entry_rep,
+                    leaf_start: kids[0].leaf_start,
+                    leaf_count: leaf_count,
+                    kind: .Struct { children: move kids },
+                }
+                let item_field: arrow.Field = entry.field.clone()
+                let item: Vec<PlanNode> = []
+                item.push(move entry)
+                PlanNode {
+                    field: arrow.Field.new(name, .List { item: Box.new(item_field) }, nullable),
+                    def_level: def,
+                    rep_depth: rep_base,
+                    leaf_start: item[0].leaf_start,
+                    leaf_count: item[0].leaf_count,
+                    kind: .List { item: move item },
+                }
+            } else if converted is .Some(ct) && ct == 3 {
                 // LIST: this group has one repeated group child, whose child is the element.
                 if kid_count != 1 || idx >= elems.len() {
                     fail .UnsupportedSchema

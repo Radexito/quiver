@@ -77,7 +77,7 @@ pub fn Options.default() -> Options {
 enum Shape {
     Leaf { phys_type: parquet.PhysicalType, converted_type: Option<i32>, logical: Option<LogicalAnn>, is_dict: bool, type_length: i32 }
     Struct { children: Vec<ShapeField> }
-    List { item: Box<ShapeField> }
+    List { item: Box<ShapeField>, is_map: bool = false }
 }
 
 struct ShapeField {
@@ -497,7 +497,27 @@ priv fn shape_of_field(move f: arrow.Field, options: Options) -> ShapeField fail
         .List { item } => {
             let box: Box<arrow.Field> = item
             let inner: arrow.Field = box.take()
-            .List { item: Box.new(move shape_of_field(move inner, options)?) }
+            // List<Struct<key, value>> maps to Parquet's MAP logical type.
+            let is_map: bool = match inner.data_type {
+                .Struct { fields } => fields.len() == 2
+                    && fields[0].name == "key" && fields[1].name == "value",
+                _ => false,
+            }
+            if is_map {
+                let inner_dt: arrow.DataType = move inner.data_type
+                let fields: Vec<arrow.Field> = match move inner_dt {
+                    .Struct { fields } => fields,
+                    _ => fail .UnsupportedSchema,
+                }
+                let key_shape: ShapeField = shape_of_field(
+                    arrow.Field.new("key", fields[0].data_type.clone(), false), options)?
+                let val_field: arrow.Field = std.mem.replace(mut fields[1], arrow.Field.new("", .Null, true))
+                let val_shape: ShapeField = shape_of_field(move val_field, options)?
+                let item_shape: Shape = .Struct { children: [move key_shape, move val_shape] }
+                .List { item: Box.new(ShapeField { name: "key_value", nullable: false, shape: move item_shape }), is_map: true }
+            } else {
+                .List { item: Box.new(move shape_of_field(move inner, options)?), is_map: false }
+            }
         },
         .LargeList { item } => {
             let box: Box<arrow.Field> = item
@@ -2417,25 +2437,42 @@ priv fn encode_schema_fields(move fields: Vec<ShapeField>, mut out: Vec<std.byte
                 out.push(move se.into_bytes())
                 encode_schema_fields(move children, mut out)
             },
-            .List { item } => {
+            .List { item, is_map } => {
                 let outer = CompactWriter.new()
                 outer.i32_field(3, if f.nullable { 1 } else { 0 })
                 outer.str_field(4, f.name)
                 outer.i32_field(5, 1)
-                outer.i32_field(6, 3)
+                if is_map {
+                    outer.i32_field(6, 1)
+                    let map_logical = CompactWriter.new()
+                    map_logical.stop()
+                    let logical = CompactWriter.new()
+                    logical.struct_field(2, map_logical.into_bytes())
+                    logical.stop()
+                    outer.struct_field(10, logical.into_bytes())
+                } else {
+                    outer.i32_field(6, 3)
+                }
                 outer.stop()
                 out.push(move outer.into_bytes())
                 let repeated = CompactWriter.new()
                 repeated.i32_field(3, 2)
-                repeated.str_field(4, "list")
-                repeated.i32_field(5, 1)
+                repeated.str_field(4, if is_map { "key_value" } else { "list" })
+                repeated.i32_field(5, if is_map { 2 } else { 1 })
                 repeated.stop()
                 out.push(move repeated.into_bytes())
                 let box: Box<ShapeField> = item
                 let inner: ShapeField = box.take()
-                let one: Vec<ShapeField> = []
-                one.push(move inner)
-                encode_schema_fields(move one, mut out)
+                if is_map {
+                    match inner.shape {
+                        .Struct { children } => encode_schema_fields(move children, mut out),
+                        _ => {},
+                    }
+                } else {
+                    let one: Vec<ShapeField> = []
+                    one.push(move inner)
+                    encode_schema_fields(move one, mut out)
+                }
             },
         }
     }
