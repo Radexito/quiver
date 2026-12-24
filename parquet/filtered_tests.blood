@@ -219,7 +219,7 @@ test "nested filtered read skips pages and keeps every matching row" {
         let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
         let meta: FileMetadata = read_file_metadata(data)?
         let (schema, nodes, _) = plan_schema(meta)?
-        assert all_flat_or_list(nodes.view_of())
+        assert nodes[1].leaf_count == 1
         // Filter column 1 is the List<Int64> column xs.
         let filters: Vec<Filter> = []
         filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 1500 } })
@@ -303,5 +303,88 @@ test "nested schema filters on a flat column too" {
         }
         assert ids.len() == 1
         assert ids[0] == 1500
+    }
+}
+
+/// First-column Int64 ids of batches.
+priv fn ids_of(batches: Vec<arrow.RecordBatch>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for b in batches {
+        match b.column(0) {
+            .Primitive(p) => for i in 0..p.len() {
+                ids.push(p.i64_at(i))
+            },
+            _ => {},
+        }
+    }
+    ids
+}
+
+test "nested filtered read handles several predicates" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 1499 } })
+        filters.push(Filter { column: 2, op: .Eq, value: .Bytes { v: std.bytes.of_str("row-1") } })
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let ids: Vec<i64> = ids_of(rows)
+        assert ids.len() == 1
+        assert ids[0] == 1499
+
+        filters.clear()
+        filters.push(Filter { column: 1, op: .Eq, value: .Int { v: 1499 } })
+        filters.push(Filter { column: 2, op: .Eq, value: .Bytes { v: std.bytes.of_str("row-2") } })
+        let (_, none) = decode_file_filtered_rows(data, filters)?
+        assert ids_of(none).len() == 0
+    }
+}
+
+test "nested filtered read handles struct filter columns" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
+        // pt is root column 3: struct<x: int64, y: string>; null when i % 10 == 0.
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 3, op: .Eq, value: .Int { v: 1501 } })
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let ids: Vec<i64> = ids_of(rows)
+        assert ids.len() == 1
+        assert ids[0] == 1501
+
+        // A null struct never matches.
+        filters.clear()
+        filters.push(Filter { column: 3, op: .Eq, value: .Int { v: 1500 } })
+        let (_, none) = decode_file_filtered_rows(data, filters)?
+        assert ids_of(none).len() == 0
+
+        // Filter on the string child of the struct.
+        filters.clear()
+        filters.push(Filter { column: 3, op: .Eq, value: .Bytes { v: std.bytes.of_str("v3") } })
+        let (_, text_rows) = decode_file_filtered_rows(data, filters)?
+        let got: Vec<i64> = ids_of(text_rows)
+        let want: Vec<i64> = []
+        for i in 0..2000u64 {
+            if i % 10 != 0 && i % 13 == 3 {
+                want.push(i.to_i64())
+            }
+        }
+        assert got.len() == want.len()
+        for k in 0..want.len() {
+            assert got[k] == want[k]
+        }
+    }
+}
+
+test "nested filtered read handles list of struct filter columns" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_multipage.parquet")?
+        // events is root column 4: list<struct<kind, value>> with values i and i+5
+        // when i % 7 != 0. Row 1496 holds 1496 and 1501; row 1501 holds 1501 and 1506.
+        let filters: Vec<Filter> = []
+        filters.push(Filter { column: 4, op: .Eq, value: .Int { v: 1501 } })
+        let (_, rows) = decode_file_filtered_rows(data, filters)?
+        let ids: Vec<i64> = ids_of(rows)
+        assert ids.len() == 2
+        assert ids[0] == 1496
+        assert ids[1] == 1501
     }
 }

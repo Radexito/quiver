@@ -48,11 +48,11 @@ writes whole columns.
     and bloom filters (`read_bloom_filter`, `bloom_can_match`).
   - `decode_file_filtered` prunes whole row groups with column statistics,
     page indexes and bloom filters before decoding them.
-  - For flat schemas, `decode_file_filtered_rows` skips non-matching pages of
-    every filter column while decoding.
-  - For flat or List-of-primitive schemas with one filter, it also skips
-    non-matching pages of the filter column (including nested list columns).
-  - List filters are existential: a list row matches when any element matches.
+  - `decode_file_filtered_rows` skips non-matching pages of every filter
+    column while decoding (flat and nested schemas, multiple filters).
+  - List and Struct filters are existential: a container row matches when any
+    value under it matches; null containers never match.
+  - Nested results are filtered by row mask for Leaf, List and Struct columns.
   - A decode followed by an encode reproduces Quiver-written files byte for
     byte, and pyarrow's files read back as equal tables.
 - `quiver.parquet.CompactWriter` / `CompactReader`: Thrift compact protocol.

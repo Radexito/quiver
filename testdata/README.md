@@ -100,17 +100,24 @@ pq.write_table(t, 'testdata/multipage.parquet', use_dictionary=False,
 ```
 
 `nested_multipage.parquet` is a 2,000-row file with a flat `id`, a nullable
-`xs: list<int64>` and a `label: string`, written with small data pages and page
-indexes so page skipping can be checked on a nested column:
+`xs: list<int64>`, a `label: string`, a nullable `pt: struct<x: int64, y: string>`
+and an `events: list<struct<kind: string, value: int64>>`, written with small
+data pages and page indexes so page skipping can be checked on nested columns:
 
 ```python
 import pyarrow as pa, pyarrow.parquet as pq
 n = 2000
 xs = [None if i % 10 == 0 else ([] if i % 10 == 1 else [i, i + 1]) for i in range(n)]
+pts = [None if i % 10 == 0 else {'x': i, 'y': f'v{i % 13}'} for i in range(n)]
+events = [[] if i % 7 == 0 else [{'kind': 'k', 'value': i},
+                                   {'kind': 'm', 'value': i + 5}] for i in range(n)]
 t = pa.table({
     'id': pa.array(range(n), pa.int64()),
     'xs': pa.array(xs, pa.list_(pa.int64())),
     'label': pa.array([f'row-{i % 7}' for i in range(n)], pa.string()),
+    'pt': pa.array(pts, pa.struct([('x', pa.int64()), ('y', pa.string())])),
+    'events': pa.array(events, pa.list_(pa.struct([('kind', pa.string()),
+                                                    ('value', pa.int64())]))),
 })
 pq.write_table(t, 'testdata/nested_multipage.parquet',
                use_dictionary=False, compression='NONE',
