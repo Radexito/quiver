@@ -8,7 +8,7 @@ jobs:
   check-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Blood 0.0.20
         run: |
           mkdir -p .tools/blood
