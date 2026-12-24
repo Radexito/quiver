@@ -17,7 +17,7 @@ writes whole columns.
 Add Quiver to a Blood package with its pinned release tag:
 
 ```sh
-blood pkg add github:anilozdev/quiver@v0.1.0
+blood pkg add github:anilozdev/quiver@v0.1.1
 ```
 
 Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
@@ -101,11 +101,13 @@ blood run -- convert /tmp/in.parquet /tmp/out.parquet [int96] [v2] [nodict] [blo
 blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
 blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
 blood run -- inspect /tmp/out.parquet
+blood run -- dict /tmp/in.parquet /tmp/out.parquet
 blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 ```
 
 `convert` reads any flat or nested Parquet file and writes it back,
-`ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
+`dict` additionally rebuilds Arrow Dictionary columns (including nested
+leaves), `ipc2parquet` bridges Arrow IPC files into Parquet, and `filter` keeps only the
 rows matching one column predicate (0-based root column index, op one of
 `eq ne lt le gt ge`; the value is parsed as int, float, boolean (`true`/`false`)
 or text from the leaf types under that column). Row groups are pruned first with statistics, page indexes
@@ -116,7 +118,7 @@ and bloom filters, then the decoded rows are filtered exactly.
 | Path | Contents |
 |---|---|
 | `lib.blood` | Package constants |
-| `main.blood` | Demo CLI (`write`, `convert`, `ipc2parquet`, `inspect`, `filter`) |
+| `main.blood` | Demo CLI (`write`, `convert`, `ipc2parquet`, `inspect`, `dict`, `filter`) |
 | `table.blood` | `quiver.Table` |
 | `error.blood` | `quiver.Error` |
 | `parquet/compact.blood` | Thrift compact-protocol writer |
@@ -157,7 +159,8 @@ MIT — see `LICENSE`.
 ## Known limits
 
 - Dictionary-encoded columns read back as their value type by default;
-  `decode_file_dictionary` rebuilds Arrow Dictionary arrays for root columns
-  (Parquet has no Arrow dictionary logical type to restore exactly).
-- Nested columns cover List and Struct; there is no Map or Union in Arrow's
-  package.
+  `decode_file_dictionary` rebuilds Arrow Dictionary arrays for flat and nested
+  `List`/`Struct` leaves whose column chunks had a dictionary page (Parquet has
+  no Arrow dictionary logical type to restore exactly).
+- Nested columns cover List and Struct; there is no Map or Union in Blood's
+  `arrow` package.

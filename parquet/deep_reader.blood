@@ -416,7 +416,7 @@ priv fn assemble_node(
                         if pos > 0 {
                             offsets.push_u32_le(elems.to_u32())
                         }
-                        if ld.defs.at(pos).to_u64() >= node.def_level + 1 {
+                        if ld.defs.at(ids0.at(pos)).to_u64() >= node.def_level + 1 {
                             elems += 1
                         } else {
                             has_marker = true

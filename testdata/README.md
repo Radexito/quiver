@@ -153,3 +153,21 @@ t = pa.table({'x': pa.array(list(range(200)), pa.int64()),
 pq.write_table(t, 'testdata/lz4.parquet', compression='LZ4')
 pq.write_table(t, 'testdata/brotli.parquet', compression='BROTLI')
 ```
+
+`nested_dict.parquet` has a `tags: list<string>`, a
+`pt: struct<x: int64, k: string>` and a `mat: list<list<string>>`, written by
+pyarrow with dictionary encoding on the string leaves. It exercises nested
+dictionary reconstruction and deep list-of-list offsets:
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq
+t = pa.table({
+    'tags': pa.array([['a', 'b'], [], None, ['b', 'a']], pa.list_(pa.string())),
+    'pt': pa.array([{'x': 1, 'k': 'lo'}, None, {'x': 2, 'k': 'hi'}, {'x': 3, 'k': 'lo'}],
+                   pa.struct([('x', pa.int64()), ('k', pa.string())])),
+    'mat': pa.array([[['p', 'q']], [['q']], None, [['p', 'p']]],
+                    pa.list_(pa.list_(pa.string()))),
+})
+pq.write_table(t, 'testdata/nested_dict.parquet', use_dictionary=True,
+               compression='NONE')
+```

@@ -124,3 +124,164 @@ test "parquet writer handles a single-valued dictionary" {
         _ => assert false,
     }
 }
+
+test "dictionary read rebuilds nested dictionary columns" {
+    provide { std.sys.Host } {
+        let data: Vec<u8> = std.sys.Fs.read("testdata/nested_dict.parquet")?
+        let (plain_schema, plain_batches) = decode_file(data)?
+        let (schema, batches) = decode_file_dictionary(data)?
+        assert schema.num_fields() == 3
+        match schema.fields[0].data_type {
+            .List { item } => assert item.view().data_type is .Dictionary { .. },
+            _ => assert false,
+        }
+        match schema.fields[1].data_type {
+            .Struct { fields } => {
+                assert fields[0].data_type is .Dictionary { .. }
+                assert fields[1].data_type is .Dictionary { .. }
+            },
+            _ => assert false,
+        }
+        match schema.fields[2].data_type {
+            .List { item } => match item.view().data_type {
+                .List { item: inner } => assert inner.view().data_type is .Dictionary { .. },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let b: arrow.RecordBatch = batches[0]
+        assert b.num_rows() == 4
+        match b.column(0) {
+            .List(l) => match l.values() {
+                .Dictionary(da) => match da.values() {
+                    .Binary(v) => {
+                        assert v.get_str(da.key_index(0))? == .Some("a")
+                        assert v.get_str(da.key_index(1))? == .Some("b")
+                        assert v.get_str(da.key_index(2))? == .Some("b")
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match b.column(1) {
+            .Struct(s) => match s.column(1) {
+                .Dictionary(da) => {
+                    assert da.len() == 4
+                    assert !da.is_valid(1)
+                    match da.values() {
+                        .Binary(v) => {
+                            assert v.get_str(da.key_index(0))? == .Some("lo")
+                            assert v.get_str(da.key_index(2))? == .Some("hi")
+                            assert v.get_str(da.key_index(3))? == .Some("lo")
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        // Writing the rebuilt dictionary arrays back reproduces the plain values.
+        let out: Vec<u8> = encode(schema, batches)?
+        let (rt_schema, rt_batches) = decode_file(out)?
+        assert rt_schema == plain_schema
+        let rb: arrow.RecordBatch = rt_batches[0]
+        let pb: arrow.RecordBatch = plain_batches[0]
+        assert rb.num_rows() == pb.num_rows()
+        match rb.column(2) {
+            .List(outer) => match outer.values() {
+                .List(inner) => match inner.values() {
+                    .Binary(v) => {
+                        assert v.len() == 5
+                        assert v.get_str(0)? == .Some("p")
+                        assert v.get_str(1)? == .Some("q")
+                        assert v.get_str(4)? == .Some("p")
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "dictionary read rebuilds fixed-size binary dictionary leaves" {
+    let vals_bytes = std.bytes.Bytes.new()
+    vals_bytes.push_bytes(b"aaa")
+    vals_bytes.push_bytes(b"bbb")
+    let vals: arrow.FixedSizeBinaryArray = arrow.FixedSizeBinaryArray.from_parts(
+        3,
+        arrow.Buffer.from_bytes(move vals_bytes),
+        arrow.NullBuffer.none(2),
+        0,
+        2,
+    )?
+    let keys_bytes = std.bytes.Bytes.new()
+    keys_bytes.push_u32_le(0)
+    keys_bytes.push_u32_le(1)
+    keys_bytes.push_u32_le(0)
+    keys_bytes.push_u32_le(1)
+    keys_bytes.push_u32_le(0)
+    let keys: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(
+        .Int32,
+        arrow.Buffer.from_bytes(move keys_bytes),
+        arrow.NullBuffer.none(5),
+        0,
+        5,
+    )?
+    let da: arrow.DictionaryArray = arrow.DictionaryArray.from_parts(
+        .Int32,
+        false,
+        move keys,
+        arrow.Array.FixedSizeBinary(vals),
+    )?
+    let dt: arrow.DataType = .Dictionary {
+        key_type: .Int32,
+        value_type: Box.new(.FixedSizeBinary { byte_width: 3 }),
+        ordered: false,
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("f", dt, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.Dictionary(da)])?
+    let bytes: Vec<u8> = encode(schema, [batch])?
+    let (out_schema, batches) = decode_file_dictionary(bytes)?
+    assert out_schema.fields[0].data_type is .Dictionary { .. }
+    match batches[0].column(0) {
+        .Dictionary(da) => match da.values() {
+            .FixedSizeBinary(f) => {
+                assert f.byte_width() == 3
+                assert std.bytes.eq(f.bytes_at(da.key_index(0)), b"aaa")
+                assert std.bytes.eq(f.bytes_at(da.key_index(1)), b"bbb")
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "dictionary read detects dictionary pages in later row groups" {
+    let plain = arrow.Int64Builder.new()
+    for i in 0..80 {
+        plain.append(i.to_i64())
+    }
+    let repeated = arrow.Int64Builder.new()
+    for i in 0..160 {
+        repeated.append(if i % 2 == 0 { 10 } else { 20 })
+    }
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("x", .Int64, true)])
+    let b1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [plain.finish()])?
+    let b2: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [repeated.finish()])?
+    let bytes: Vec<u8> = encode(schema, [b1, b2])?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    assert meta.row_groups.len() == 2
+    assert meta.row_groups[0].columns[0].dictionary_page_offset is .None
+    assert meta.row_groups[1].columns[0].dictionary_page_offset is .Some(_)
+    let (out_schema, batches) = decode_file_dictionary(bytes)?
+    assert out_schema.fields[0].data_type is .Dictionary { .. }
+    assert batches.len() == 2
+    for b in batches {
+        assert b.column(0) is .Dictionary(_)
+    }
+}

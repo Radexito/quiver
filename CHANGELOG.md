@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+- `decode_file_dictionary` (and the CLI `dict` command) now rebuild Arrow
+  Dictionary arrays inside `List` and `Struct` columns, detect dictionary pages
+  across all row groups, and handle `FixedSizeBinary` dictionary leaves.
+- Writer now emits dictionary-encoded `Struct` children.
+- Reader fixes nested list offset calculation when row selection indices are
+  non-contiguous (`List<List<...>>`).
+- Add `testdata/nested_dict.parquet` and nested dictionary/list regression tests.
+
 ## 0.1.0
 
 - `quiver.Table` and `quiver.parquet.encode` / `encode_table`: Arrow to Parquet

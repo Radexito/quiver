@@ -8,6 +8,7 @@ pub fn dictionary_encode(arr: arrow.Array) -> Option<arrow.DictionaryArray> fail
     match arr {
         .Primitive(a) => dictionary_encode_primitive(a)?,
         .Binary(a) => dictionary_encode_binary(a)?,
+        .FixedSizeBinary(a) => dictionary_encode_fixed(a)?,
         _ => .None,
     }
 }
@@ -116,49 +117,220 @@ priv fn dictionary_encode_binary(a: arrow.BinaryArray) -> Option<arrow.Dictionar
     .Some(move da)
 }
 
-/// Read a file, returning dictionary-encoded root columns as Arrow Dictionary.
-///
-/// Only top-level columns are converted; nested columns stay in their decoded
-/// value type.
+/// Which Arrow leaves of a node should be rebuilt as Dictionary arrays.
+enum DictPlan {
+    Dict
+    Plain
+    /// Single-element vector, mirroring `NodeKind.List`.
+    List { item: Vec<DictPlan> }
+    Struct { children: Vec<DictPlan> }
+}
+
+/// Whether any row group's column chunk at `leaf` had a dictionary page.
+priv fn leaf_had_dict(meta: FileMetadata, leaf: u64) -> bool {
+    for rg in meta.row_groups {
+        if leaf < rg.columns.len() && rg.columns[leaf].dictionary_page_offset is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the dictionary plan for one schema node.
+priv fn dict_plan(node: PlanNode, meta: FileMetadata) -> DictPlan {
+    match node.kind {
+        .Leaf { .. } => if leaf_had_dict(meta, node.leaf_start) { .Dict } else { .Plain },
+        .List { item } => .List { item: [dict_plan(item[0], meta)] },
+        .Struct { children } => {
+            let parts: Vec<DictPlan> = Vec.with_capacity(children.len())
+            for c in children {
+                parts.push(dict_plan(c, meta))
+            }
+            .Struct { children: parts }
+        },
+    }
+}
+
+/// Rewrite a field's type according to `plan`.
+priv fn dict_field(plan: DictPlan, move f: arrow.Field) -> arrow.Field fails { quiver.Error } {
+    match plan {
+        .Plain => move f,
+        .Dict => arrow.Field.new(
+            f.name,
+            .Dictionary { key_type: .Int32, value_type: Box.new(move f.data_type), ordered: false },
+            f.nullable,
+        ),
+        .List { item } => {
+            let item_field0: arrow.Field = match move f.data_type {
+                .List { item: bf } => bf.take(),
+                _ => fail .UnsupportedSchema,
+            }
+            let item_field: arrow.Field = dict_field(item[0], move item_field0)?
+            arrow.Field.new(
+                f.name,
+                .List { item: Box.new(move item_field) },
+                f.nullable,
+            )
+        },
+        .Struct { children } => {
+            let fields: Vec<arrow.Field> = match move f.data_type {
+                .Struct { fields } => fields,
+                _ => fail .UnsupportedSchema,
+            }
+            let out: Vec<arrow.Field> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                out.push(dict_field(children[i], fields[i].clone())?)
+            }
+            arrow.Field.new(f.name, .Struct { fields: move out }, f.nullable)
+        },
+    }
+}
+
+/// Rebuild one Arrow array, dictionary-encoding the leaves marked in `plan`.
+priv fn dict_encode_array(plan: DictPlan, move arr: arrow.Array) -> arrow.Array fails { quiver.Error } {
+    match plan {
+        .Plain => move arr,
+        .Dict => match dictionary_encode(arr)? {
+            .Some(da) => arrow.Array.Dictionary(da),
+            .None => fail .UnsupportedType,
+        },
+        .List { item } => match arr {
+            .List(la) => {
+                let child: arrow.Array = dict_encode_array(item[0], la.values().to_owned())?
+                let item_field: arrow.Field = la.item_field().to_owned()
+                item_field.data_type = child.data_type()
+                let offsets: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.slice.to_vec(la.offsets_bytes()))
+                let out: arrow.ListArray = try {
+                    arrow.ListArray.from_parts(
+                        move item_field,
+                        la.is_large(),
+                        arrow.Buffer.from_bytes(move offsets),
+                        move child,
+                        la.nulls_view().to_owned(),
+                        la.offset(),
+                        la.len(),
+                    )?
+                } catch {
+                    _ => fail .UnsupportedSchema,
+                }
+                arrow.Array.List(out)
+            },
+            _ => fail .UnsupportedSchema,
+        },
+        .Struct { children } => match arr {
+            .Struct(sa) => {
+                let cols: Vec<arrow.Array> = Vec.with_capacity(children.len())
+                for i in 0..children.len() {
+                    cols.push(dict_encode_array(children[i], sa.column(i).to_owned())?)
+                }
+                let fields: Vec<arrow.Field> = Vec.with_capacity(children.len())
+                for i in 0..children.len() {
+                    let f: arrow.Field = sa.fields()[i].clone()
+                    f.data_type = cols[i].data_type()
+                    fields.push(move f)
+                }
+                let out: arrow.StructArray = try {
+                    arrow.StructArray.from_parts(fields, cols, sa.nulls_view().to_owned(), sa.len())?
+                } catch {
+                    _ => fail .UnsupportedSchema,
+                }
+                arrow.Array.Struct(out)
+            },
+            _ => fail .UnsupportedSchema,
+        },
+    }
+}
+
+priv fn dictionary_encode_fixed(a: arrow.FixedSizeBinaryArray) -> Option<arrow.DictionaryArray> fails { quiver.Error } {
+    let width: u64 = a.byte_width()
+    let seen: Map<Vec<u8>, u32> = Map.new()
+    let unique: std.bytes.Bytes = std.bytes.Bytes.new()
+    let keys = arrow.Int32Builder.with_capacity(a.len())
+    for i in 0..a.len() {
+        if !a.is_valid(i) {
+            keys.append_null()
+        } else {
+            let v: [u8] = a.bytes_at(i)
+            let code: u64 = match seen.index_of_slice_opt(v) {
+                .Some(c) => c,
+                .None => {
+                    let c: u64 = seen.len()
+                    let owned: Vec<u8> = std.slice.to_vec(v)
+                    seen.insert(move owned, c.to_u32())
+                    unique.push_bytes(v)
+                    c
+                },
+            }
+            keys.append(code.to_i32())
+        }
+    }
+    let distinct: u64 = seen.len()
+    let values: arrow.FixedSizeBinaryArray = try {
+        arrow.FixedSizeBinaryArray.from_parts(
+            width.to_i32(),
+            arrow.Buffer.from_bytes(move unique),
+            arrow.NullBuffer.none(distinct),
+            0,
+            distinct,
+        )?
+    } catch {
+        _ => fail .InvalidPage,
+    }
+    let keys_arr: arrow.Array = keys.finish()
+    let keys_prim: arrow.PrimitiveArray = match keys_arr {
+        .Primitive(p) => p,
+        _ => return .None,
+    }
+    let da: arrow.DictionaryArray = try {
+        arrow.DictionaryArray.from_parts(.Int32, false, move keys_prim, arrow.Array.FixedSizeBinary(values))?
+    } catch {
+        _ => fail .InvalidPage,
+    }
+    .Some(move da)
+}
+
+/// Whether a dictionary plan leaves every leaf untouched.
+priv fn plan_is_plain(plan: DictPlan) -> bool {
+    match plan {
+        .Plain => true,
+        .Dict => false,
+        .List { item } => plan_is_plain(item[0]),
+        .Struct { children } => {
+            for c in children {
+                if !plan_is_plain(c) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// Read a file, rebuilding dictionary-encoded columns as Arrow Dictionary,
+/// including dictionary leaves inside List and Struct columns.
 pub fn decode_file_dictionary(file: [u8]) -> (arrow.Schema, Vec<arrow.RecordBatch>) fails { quiver.Error } {
     let meta: FileMetadata = read_file_metadata(file)?
-    let (schema, batches) = decode_file(file)?
-    let flags: Vec<bool> = Vec.with_capacity(schema.num_fields())
-    for c in 0..schema.num_fields() {
-        let had_dict: bool = if meta.row_groups.len() > 0 && c < meta.row_groups[0].columns.len() {
-            meta.row_groups[0].columns[c].dictionary_page_offset is .Some(_)
-        } else {
-            false
-        }
-        flags.push(had_dict)
+    let (schema, nodes, _leaf_plans) = plan_schema(meta)?
+    let plans: Vec<DictPlan> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        plans.push(dict_plan(n, meta))
     }
     let new_fields: Vec<arrow.Field> = Vec.with_capacity(schema.num_fields())
+    let needs_work: bool = false
     for c in 0..schema.num_fields() {
-        let f: arrow.Field = schema.fields[c].clone()
-        if flags[c] {
-            let dt: arrow.DataType = f.data_type.clone()
-            new_fields.push(arrow.Field.new(
-                f.name,
-                .Dictionary { key_type: .Int32, value_type: Box.new(move dt), ordered: false },
-                f.nullable,
-            ))
-        } else {
-            new_fields.push(move f)
+        if !plan_is_plain(plans[c]) {
+            needs_work = true
         }
+        new_fields.push(dict_field(plans[c], schema.fields[c].clone())?)
     }
     let new_schema: arrow.Schema = arrow.Schema.new(move new_fields)
+    let (_, batches) = decode_file(file)?
+    if !needs_work {
+        return (new_schema, move batches)
+    }
     let out: Vec<arrow.RecordBatch> = Vec.with_capacity(batches.len())
     for b in batches {
         let cols: Vec<arrow.Array> = Vec.with_capacity(schema.num_fields())
         for c in 0..schema.num_fields() {
-            if flags[c] {
-                match dictionary_encode(b.column(c))? {
-                    .Some(da) => cols.push(move arrow.Array.Dictionary(da)),
-                    .None => cols.push(b.column(c).to_owned()),
-                }
-            } else {
-                cols.push(b.column(c).to_owned())
-            }
+            cols.push(dict_encode_array(plans[c], b.column(c).to_owned())?)
         }
         let nb: arrow.RecordBatch = try {
             arrow.RecordBatch.new(new_schema.clone(), cols)?

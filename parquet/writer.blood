@@ -1180,6 +1180,36 @@ priv fn emit_struct_child(
                 w.bool_bits.push(a.value(row))
             }
         },
+        .Dictionary(da) => {
+            if !w.dict_set {
+                let vals: view arrow.Array = da.values()
+                if arrow.Array.null_count(vals) > 0 {
+                    fail .UnsupportedSchema
+                }
+                let tmp = LeafWriter.new()
+                for k in 0..arrow.Array.len(vals) {
+                    append_plain_value(vals, k, pt, mut tmp)?
+                }
+                w.dict_len = arrow.Array.len(vals)
+                w.dict_values = move tmp.values
+                w.dict_set = true
+            }
+            for row in start..end {
+                let sv: bool = !struct_nullable || s.is_valid(row)
+                let cv: bool = sv && da.is_valid(row)
+                if sv && !cv && !child_nullable {
+                    fail .SchemaMismatch
+                }
+                let _ = struct_entry(mut w, sv, cv, struct_nullable, child_nullable)
+                if cv {
+                    let code: u64 = da.key_index(row)
+                    if code >= w.dict_len {
+                        fail .InvalidPage
+                    }
+                    w.codes.push(code.to_u32())
+                }
+            }
+        },
         _ => fail .UnsupportedType,
     }
 }
