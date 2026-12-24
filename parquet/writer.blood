@@ -1539,7 +1539,7 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool, value_enc: p
 /// Build a bloom filter over a leaf's plain values, or None for types
 /// without one.
 priv fn build_bloom(lw: LeafWriter, spec: LeafSpec, blocks: u64) -> Option<BloomFilter> {
-    if spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray {
+    if spec.phys_type == .Boolean || spec.phys_type == .Int96 {
         return .None
     }
     let bf = BloomFilter.with_blocks(blocks)
@@ -1620,7 +1620,7 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
     let min_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let max_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let has: bool = false
-    let skip: bool = spec.is_dict || spec.phys_type == .Boolean || spec.phys_type == .Int96 || spec.phys_type == .FixedLenByteArray || stats_unsigned(spec.converted_type)
+    let skip: bool = spec.is_dict || spec.phys_type == .Boolean || stats_unsigned(spec.converted_type)
     if !skip {
         if spec.phys_type == .Int32 {
             let lo: i32 = 0
@@ -1758,6 +1758,86 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                 }
             }
             has = !first
+        } else if spec.phys_type == .FixedLenByteArray {
+            let width: u64 = spec.type_length.to_u64()
+            if width > 0 {
+                let vals: [u8] = lw.values.view_of()
+                let first: bool = true
+                let vi: u64 = 0
+                for i in 0..lw.entries {
+                    if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
+                        if (vi + 1) * width > vals.len() {
+                            break
+                        }
+                        let v: [u8] = vals[vi * width..vi * width + width]
+                        vi += 1
+                        if first {
+                            min_b.push_bytes(v)
+                            max_b.push_bytes(v)
+                            first = false
+                        } else {
+                            let less: bool = bytes_lt(v, min_b.view_of())
+                            if less {
+                                min_b.clear()
+                                min_b.push_bytes(v)
+                            } else {
+                                let greater: bool = bytes_lt(max_b.view_of(), v)
+                                if greater {
+                                    max_b.clear()
+                                    max_b.push_bytes(v)
+                                }
+                            }
+                        }
+                    }
+                }
+                has = !first
+            }
+        } else if spec.phys_type == .Int96 {
+            let vals: [u8] = lw.values.view_of()
+            let first: bool = true
+            let min_at: u64 = 0
+            let max_at: u64 = 0
+            let min_julian: i32 = 0
+            let min_nanos: i64 = 0
+            let max_julian: i32 = 0
+            let max_nanos: i64 = 0
+            let vi: u64 = 0
+            for i in 0..lw.entries {
+                if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
+                    let at: u64 = vi * 12
+                    vi += 1
+                    if at + 12 > vals.len() {
+                        break
+                    }
+                    let nanos: i64 = std.bytes.load_i64_le(vals, at)
+                    let julian: i32 = std.bytes.load_i32_le(vals, at + 8)
+                    if first {
+                        first = false
+                        min_at = at
+                        max_at = at
+                        min_julian = julian
+                        min_nanos = nanos
+                        max_julian = julian
+                        max_nanos = nanos
+                    } else {
+                        if julian < min_julian || (julian == min_julian && nanos < min_nanos) {
+                            min_at = at
+                            min_julian = julian
+                            min_nanos = nanos
+                        }
+                        if julian > max_julian || (julian == max_julian && nanos > max_nanos) {
+                            max_at = at
+                            max_julian = julian
+                            max_nanos = nanos
+                        }
+                    }
+                }
+            }
+            if !first {
+                min_b.push_bytes(vals[min_at..min_at + 12])
+                max_b.push_bytes(vals[max_at..max_at + 12])
+                has = true
+            }
         }
     }
     EncodedStats {

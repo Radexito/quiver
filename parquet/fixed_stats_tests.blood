@@ -1,0 +1,148 @@
+namespace quiver.parquet
+
+test "parquet writer records statistics for fixed size binary and int96" {
+    let ts_data = std.bytes.Bytes.new()
+    ts_data.push_u64_le(0)
+    ts_data.push_u64_le(1_700_000_000_123_456_789)
+    ts_data.push_u64_le(0)
+    let ts = arrow.PrimitiveArray.from_parts(
+        .Timestamp { unit: .Nanosecond, timezone: .None },
+        arrow.Buffer.from_bytes(move ts_data),
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_slice(b"\x05"), 0, 3, 1)?
+        ,
+        0,
+        3,
+    )?
+    let fb_data = std.bytes.Bytes.new()
+    fb_data.push_bytes(b"bbbb")
+    fb_data.push_bytes(b"aaaa")
+    fb_data.push_bytes(b"cccc")
+    let fb = arrow.FixedSizeBinaryArray.from_parts(
+        4,
+        arrow.Buffer.from_bytes(move fb_data),
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_slice(b"\x05"), 0, 3, 1)?,
+        0,
+        3,
+    )?
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("ts", .Timestamp { unit: .Nanosecond, timezone: .None }, true),
+        arrow.Field.new("fb", .FixedSizeBinary { byte_width: 4 }, true),
+    ])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [arrow.Array.Primitive(ts), arrow.Array.FixedSizeBinary(fb)],
+    )?
+    let bytes: Vec<u8> = encode_with(
+        schema,
+        [batch],
+        Options { int96_timestamps: true, bloom_filter: true },
+    )?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let ts_cm: ColumnMeta = meta.row_groups[0].columns[0]
+    assert ts_cm.has_min_max
+    assert ts_cm.null_count == .Some(1)
+    assert ts_cm.min_value.len() == 12
+    assert ts_cm.max_value.len() == 12
+    let fb_cm: ColumnMeta = meta.row_groups[0].columns[1]
+    assert fb_cm.has_min_max
+    assert fb_cm.null_count == .Some(1)
+    assert std.bytes.eq(fb_cm.min_value, b"bbbb")
+    assert std.bytes.eq(fb_cm.max_value, b"cccc")
+
+    let ci: ColumnIndex = read_column_index(bytes, fb_cm)?
+    let preds: Vec<parquet.Predicate> = []
+    preds.push(parquet.Predicate { col_index: 1, op: .Eq, value: .Bytes { v: std.bytes.of_str("bbbb") } })
+    assert page_can_match(ci, 0, .FixedLenByteArray, preds[0])
+    preds.clear()
+    preds.push(parquet.Predicate { col_index: 1, op: .Eq, value: .Bytes { v: std.bytes.of_str("zzzz") } })
+    assert !page_can_match(ci, 0, .FixedLenByteArray, preds[0])
+
+    let bf: BloomFilterRef = match read_bloom_filter(bytes, fb_cm)? {
+        .Some(x) => x,
+        .None => fail quiver.Error.InvalidPage,
+    }
+    assert bloom_can_match(bf, bytes, b"bbbb")
+    assert bloom_can_match(bf, bytes, b"cccc")
+
+    // Row group statistics prune a fixed-length predicate.
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 1, op: .Eq, value: .Bytes { v: std.bytes.of_str("zzzz") } })
+    let (_, kept) = decode_file_filtered_rows(bytes, filters)?
+    assert kept.len() == 0
+    filters.clear()
+    filters.push(Filter { column: 1, op: .Eq, value: .Bytes { v: std.bytes.of_str("bbbb") } })
+    let (_, kept2) = decode_file_filtered_rows(bytes, filters)?
+    assert kept2.len() == 1
+    assert kept2[0].num_rows() == 1
+
+    // The file still decodes fully.
+    let (_, all) = decode_file(bytes)?
+    assert all[0].num_rows() == 3
+}
+
+/// Build a one-column timestamp batch from nanosecond values.
+priv fn int96_batch(move schema: arrow.Schema, values: Vec<i64>) -> arrow.RecordBatch fails { arrow.Error } {
+    let raw = std.bytes.Bytes.new()
+    for v in values {
+        raw.push_u64_le(v.to_u64())
+    }
+    let arr: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(
+        .Timestamp { unit: .Nanosecond, timezone: .None },
+        arrow.Buffer.from_bytes(move raw),
+        arrow.NullBuffer.none(values.len()),
+        0,
+        values.len(),
+    )?
+    arrow.RecordBatch.new(schema, [arrow.Array.Primitive(arr)])?
+}
+
+test "int96 statistics prune row groups and pages" {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("ts", .Timestamp { unit: .Nanosecond, timezone: .None }, false),
+    ])
+    let b0: arrow.RecordBatch = int96_batch(schema.clone(), [0, 1000])?
+    let b1: arrow.RecordBatch = int96_batch(schema.clone(), [1_500_000, 2_000_000])?
+    let batches: Vec<arrow.RecordBatch> = [b0, b1]
+
+    // Single page per row group: chunk statistics hold INT96 min/max.
+    let one: Vec<u8> = encode_with(schema, batches, Options { int96_timestamps: true })?
+    let one_meta: FileMetadata = read_file_metadata(one)?
+    assert one_meta.row_groups.len() == 2
+    assert one_meta.row_groups[0].columns[0].has_min_max
+    assert one_meta.row_groups[1].columns[0].has_min_max
+    let (_, one_nodes, _) = plan_schema(one_meta)?
+    let filters: Vec<Filter> = []
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 1_500_000 } })
+    assert !row_group_may_match(one, one_meta, 0, one_nodes.view_of(), filters)
+    assert row_group_may_match(one, one_meta, 1, one_nodes.view_of(), filters)
+
+    // Two pages per row group: page-level INT96 pruning from the ColumnIndex.
+    let bytes: Vec<u8> = encode_with(
+        schema,
+        batches.clone(),
+        Options { int96_timestamps: true, max_page_rows: 1 },
+    )?
+    let meta: FileMetadata = read_file_metadata(bytes)?
+    let (_, nodes, _) = plan_schema(meta)?
+    assert meta.row_groups.len() == 2
+    let cm: ColumnMeta = meta.row_groups[1].columns[0]
+    let ci: ColumnIndex = read_column_index(bytes, cm)?
+    assert ci.min_values.len() == 2
+    let preds: Vec<parquet.Predicate> = []
+    preds.push(parquet.Predicate { col_index: 0, op: .Eq, value: .Int { v: 2_000_000 } })
+    assert !page_can_match(ci, 0, .Int96, preds[0])
+    assert page_can_match(ci, 1, .Int96, preds[0])
+
+    assert !row_group_may_match(bytes, meta, 0, nodes.view_of(), filters)
+    assert row_group_may_match(bytes, meta, 1, nodes.view_of(), filters)
+
+    filters.clear()
+    filters.push(Filter { column: 0, op: .Eq, value: .Int { v: 2_000_000 } })
+    let (_, rows) = decode_file_filtered_rows(bytes, filters)?
+    assert rows.len() == 1
+    assert rows[0].num_rows() == 1
+    match rows[0].column(0) {
+        .Primitive(p) => assert p.i64_at(0) == 2_000_000,
+        _ => assert false,
+    }
+}

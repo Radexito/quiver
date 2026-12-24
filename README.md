@@ -36,8 +36,9 @@ writes whole columns.
     `.DeltaLengthByteArray` and `.DeltaByteArray` write byte-array leaves as
     DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY (other leaves fall back to
     PLAIN).
-  - Per-column statistics (min/max/null count) and `TYPE_DEFINED_ORDER`
-    column orders, so readers can prune row groups.
+  - Per-column statistics (min/max/null count) for every leaf type,
+    including INT96 and fixed-size binary, and `TYPE_DEFINED_ORDER` column
+    orders, so readers can prune row groups and pages.
   - Page indexes: a `ColumnIndex` (per-page min/max/null counts) and an
     `OffsetIndex` (page locations), recorded in the footer.
   - Optional split-block bloom filters (`Options { bloom_filter: true }`).

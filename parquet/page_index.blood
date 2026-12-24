@@ -204,6 +204,15 @@ priv fn int_match(lo: i64, hi: i64, op: parquet.CmpOp, v: i64) -> bool {
 }
 
 /// Whether page `page` of a column index can match `pred`.
+/// Nanoseconds since the epoch for a 12-byte INT96 timestamp.
+priv fn int96_to_ns(raw: [u8]) -> i64 {
+    let nanos_of_day: i64 = std.bytes.load_i64_le(raw, 0)
+    let julian: i32 = std.bytes.load_i32_le(raw, 8)
+    let days: i64 = julian.to_i64() - 2_440_588
+    days.wrapping_mul(86_400_000_000_000).wrapping_add(nanos_of_day)
+}
+
+/// Whether page `page` of a column index can match `pred`.
 pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred: parquet.Predicate) -> bool {
     if page >= ci.min_values.len() || page >= ci.max_values.len() {
         return true
@@ -231,6 +240,10 @@ pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred
                     v,
                 )
             }
+            if pt == .Int96 && mn.len() == 12 && mx.len() == 12 {
+                // INT96 min/max are stored chronologically; compare in ns.
+                return int_match(int96_to_ns(mn), int96_to_ns(mx), pred.op, v)
+            }
             true
         },
         .Float { v } => {
@@ -252,7 +265,7 @@ pub fn page_can_match(ci: ColumnIndex, page: u64, pt: parquet.PhysicalType, pred
             true
         },
         .Bytes { v } => {
-            if pt == .ByteArray {
+            if pt == .ByteArray || pt == .FixedLenByteArray {
                 let c_min: i32 = cmp_bytes(v, mn)
                 let c_max: i32 = cmp_bytes(v, mx)
                 return match pred.op {

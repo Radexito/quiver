@@ -611,7 +611,7 @@ priv fn empty_column_index() -> ColumnIndex {
 /// Whether a predicate literal can ever match a leaf of this physical type.
 priv fn predicate_compatible(pt: parquet.PhysicalType, value: parquet.PredValue) -> bool {
     match value {
-        .Int { .. } => pt == .Int32 || pt == .Int64,
+        .Int { .. } => pt == .Int32 || pt == .Int64 || pt == .Int96,
         .Float { .. } => pt == .Float || pt == .Double,
         .Bytes { .. } => pt == .ByteArray || pt == .FixedLenByteArray,
     }
@@ -776,6 +776,16 @@ priv fn element_matches(arr: arrow.Array, k: u64, f: Filter) -> bool {
                 false
             }
         },
+        .FixedSizeBinary(a) => {
+            if !a.is_valid(k) {
+                return false
+            }
+            if f.value is .Bytes { v } {
+                match_bytes(f.op, a.bytes_at(k), v)
+            } else {
+                false
+            }
+        },
         .Struct(st) => {
             if !st.is_valid(k) {
                 return false
@@ -871,6 +881,15 @@ priv fn apply_filter(arr: arrow.Array, f: Filter, mut mask: Vec<bool>) {
                 mask[i] = false
             } else if f.value is .Bytes { v } {
                 mask[i] = mask[i] && match_bytes(f.op, a.bytes_at(i), v)
+            }
+        },
+        .FixedSizeBinary(a) => for i in 0..a.len() {
+            if !a.is_valid(i) {
+                mask[i] = false
+            } else if f.value is .Bytes { v } {
+                mask[i] = mask[i] && match_bytes(f.op, a.bytes_at(i), v)
+            } else {
+                mask[i] = false
             }
         },
         .List(a) => {
@@ -1325,6 +1344,42 @@ priv fn filter_column_by_mask(arr: arrow.Array, mask: [bool]) -> arrow.Array fai
             } catch {
                 _ => fail .UnsupportedType,
             }
+        },
+        .FixedSizeBinary(a) => {
+            if mask.len() != a.len() {
+                fail .InvalidPage
+            }
+            let width: u64 = a.byte_width()
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sink = BitSink.with_capacity((a.len() + 7) / 8)
+            let kept: u64 = 0
+            let nulls: u64 = 0
+            for i in 0..a.len() {
+                if mask[i] {
+                    kept += 1
+                    raw.push_bytes(a.bytes_at(i))
+                    let ok: bool = a.is_valid(i)
+                    sink.push(ok)
+                    if !ok {
+                        nulls += 1
+                    }
+                }
+            }
+            let nb: arrow.NullBuffer = if nulls == 0 {
+                arrow.NullBuffer.none(kept)
+            } else {
+                try {
+                    arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(sink.finish()), 0, kept)?
+                } catch {
+                    _ => fail .InvalidPage,
+                }
+            }
+            let out: arrow.FixedSizeBinaryArray = try {
+                arrow.FixedSizeBinaryArray.from_parts(width.to_i32(), arrow.Buffer.from_bytes(move raw), nb, 0, kept)?
+            } catch {
+                _ => fail .InvalidPage,
+            }
+            arrow.Array.FixedSizeBinary(out)
         },
         _ => fail .UnsupportedType,
     }
