@@ -1344,7 +1344,7 @@ priv fn decode_row_group_nested_filtered(
     let cols: Vec<arrow.Array> = Vec.with_capacity(nodes.len())
     for c in 0..nodes.len() {
         if c == column {
-            cols.push(move filter_column_by_mask(compact.clone(), local)?)
+            cols.push(move filter_column_by_mask(compact, local)?)
         } else {
             let cm: ColumnMeta = meta.row_groups[rg].columns[c].clone()
             let ld: LeafData = decode_entries(
