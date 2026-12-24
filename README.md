@@ -1,6 +1,8 @@
 # Quiver
 
 [![CI](https://github.com/anilozdev/quiver/actions/workflows/ci.yml/badge.svg)](https://github.com/anilozdev/quiver/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Blood 0.0.20](https://img.shields.io/badge/blood-0.0.20-orange.svg)](https://github.com/anomalyco/blood)
 
 Arrow and Parquet support for [Blood](https://blood-lang.org), the systems
 language with typed effects, ownership and a self-hosting compiler.
@@ -9,6 +11,18 @@ Quiver fills the Arrow/Parquet gaps in Blood's bundled packages: a table type,
 a Parquet writer, and a Parquet reader that rebuilds Arrow record batches.
 Blood's `parquet` package reads metadata and aggregate queries; Quiver reads and
 writes whole columns.
+
+## Install
+
+Add Quiver to a Blood package with its pinned release tag:
+
+```sh
+blood pkg add github:anilozdev/quiver@v0.1.0
+```
+
+Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
+`arrow`, `parquet`, `snappy`, `lz4` and `brotli` packages; run
+`blood pkg fetch` once in a fresh checkout.
 
 ## Features
 
@@ -128,6 +142,13 @@ The Blood toolchain is vendored under `.tools/blood` (not checked in):
 Dependencies (`arrow`, `parquet`, `snappy`, `lz4`, `brotli`) come from Blood's
 own package repository and are pinned in `package.lock`. CI installs Blood
 0.0.20 with a SHA-256 check and runs `check` and `test`.
+
+## Contributing
+
+Bug reports, feature requests and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the local setup and verification steps,
+or open a [discussion](https://github.com/anilozdev/quiver/discussions) for
+design questions.
 
 ## License
 
