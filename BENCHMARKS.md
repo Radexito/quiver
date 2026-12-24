@@ -1,56 +1,51 @@
 # Benchmarks
 
 Machine: AMD Ryzen 9 9950X, Linux x86-64, Blood 0.0.20.
-Run with `.tools/blood/blood bench --samples 10`.
+Run with `.tools/blood/blood bench --samples 20`.
 
-| Benchmark | median | min |
-|---|---|---|
-| `bench_encode_flat` (20k rows, i64/f64/str/bool) | 0.83 ms | 0.60 ms |
-| `bench_decode_flat` (same data) | 0.21 ms | 0.19 ms |
-| `bench_encode_nested` (20k rows, `List<Int64>` x3) | 0.80 ms | 0.67 ms |
-| `bench_encode_struct` (20k rows, struct i64/f64/str) | 0.81 ms | 0.73 ms |
-| `bench_decode_flat_nulls` (50% nulls, mixed) | 0.24 ms | 0.20 ms |
-| `bench_decode_list_nulls` (null/empty lists, null elements) | 0.46 ms | 0.43 ms |
-| `bench_encode_flat_nulls` | 0.78 ms | 0.74 ms |
-| `bench_encode_list_nulls` | 0.35 ms | 0.32 ms |
-| `bench_decode_binary_heavy` (long strings, 20% nulls) | 0.11 ms | 0.10 ms |
-| `bench_encode_binary_heavy` | 0.37 ms | 0.34 ms |
-| `bench_decode_nested` (same data) | 0.40 ms | 0.37 ms |
+## Current numbers
 
-Decode was 3.20 ms / 3.37 ms (flat / nested) originally, 0.92 / 0.99 after
-moving leaf buffers, 0.70 / 0.86 after range-or-list selections, and
-0.33 / 0.42 after removing the V1 tail copy and preallocating level and value
-buffers (allocs 181 -> 65, heap 4.67 -> 1.43 MB for flat).
+| Benchmark | median | min | allocs | heap |
+|---|---|---|---|---|
+| `bench_decode_flat` (20k rows, i64/f64/str/bool) | 0.12 ms | 0.12 ms | 49 | 0.79 MB |
+| `bench_decode_flat_nulls` (50% nulls, mixed) | 0.12 ms | 0.12 ms | 45 | 0.68 MB |
+| `bench_decode_binary_heavy` (long strings, 20% nulls) | 0.07 ms | 0.07 ms | 22 | 2.16 MB |
+| `bench_decode_nested` (20k rows, `List<Int64>` x3) | 0.15 ms | 0.15 ms | 33 | 0.93 MB |
+| `bench_decode_nested_pages` (128-row pages) | 0.16 ms | 0.16 ms | 31 | 0.93 MB |
+| `bench_decode_nested_deep` (`List<List<Int64>>`) | 0.29 ms | 0.29 ms | 48 | 1.38 MB |
+| `bench_decode_list_struct` (`List<Struct<i64,str>>`) | 0.27 ms | 0.27 ms | 81 | 2.58 MB |
+| `bench_decode_list_nulls` (null/empty lists, null elements) | 0.22 ms | 0.22 ms | 57 | 1.52 MB |
+| `bench_encode_flat` (dictionary auto) | 0.35 ms | 0.35 ms | 222 | 3.16 MB |
+| `bench_encode_flat_plain` (dictionary off) | 0.29 ms | 0.29 ms | 177 | 3.08 MB |
+| `bench_encode_flat_nulls` | 0.39 ms | 0.38 ms | 182 | 1.59 MB |
+| `bench_encode_binary_heavy` | 0.22 ms | 0.22 ms | 114 | 9.30 MB |
+| `bench_encode_nested` (`List<Int64>` x3) | 0.33 ms | 0.33 ms | 110 | 3.47 MB |
+| `bench_encode_struct` (struct i64/f64/str) | 0.41 ms | 0.41 ms | 272 | 4.53 MB |
+| `bench_encode_list_nulls` | 0.17 ms | 0.17 ms | 113 | 1.49 MB |
+| `bench_decode_nested_multipage_full` (20k rows, 128-row pages) | 0.16 ms | 0.16 ms | 31 | 0.93 MB |
+| `bench_decode_nested_multipage_filtered` (same, `Eq 1500`) | 0.05 ms | 0.05 ms | 743 | 2.01 MB |
 
-Decode medians move with machine load; the numbers above are one run and the
-allocation counts are the steadier evidence. The nested path dropped from 74
-to 33 allocations and from 2.63 to 1.11 MB heap after removing the per-list
-slot-start vector (offsets now come from a single pass), and to 0.93 MB after
-repetition levels were stored as bytes. The suite now also covers nested lists
-and lists of structs. The bench suite
-also covers null-heavy flat data, lists with null/empty entries and null
-elements, struct columns, and long binary/string columns. Byte-array decode
-tracks memory bandwidth: tightening its bounds checks left the time flat, but
-removing the per-page payload copy (V1 pages are now read in place) cut flat
-decode heap from 1.18 to 0.70 MB and binary decode from 4.15 to 2.16 MB, bringing
-flat decode to pyarrow's ~0.2 ms. A direct
-top-level leaf path (no index selection or plan walk, null bitmap only when
-needed, no stored definition levels) brought flat decode to 41 allocations and
-1.18 MB heap per iteration, from 65 and 1.43 MB.
+## Optimization history
 
-Encode improved a lot: a bulk-append fast path for flat primitive leaves (no
-per-row dispatch, whole value spans copied at once) took `bench_encode_flat`
-from 6.50 ms median / 2.06 ms min to 0.80 ms / 0.63 ms, with allocs 253 -> 165
-and heap 5.20 -> 3.52 MB. A specialized list-of-primitive walk took
-`bench_encode_nested` from 2.31 ms / 1.84 ms to 0.80 ms / 0.67 ms, and a
-struct-of-primitive walk took `bench_encode_struct` from 2.21 ms / 2.08 ms to
-about 0.81 ms / 0.73 ms.
+- Decode started at 3.20 ms / 3.37 ms (flat / nested).
+- Moving leaf buffers instead of copying them: 0.92 / 0.99 ms.
+- Range-or-list entry selections instead of `Vec<Vec<u64>>`: 0.70 / 0.86 ms.
+- Removing the V1 tail copy (`Bytes.consume`) and preallocating level/value
+  buffers: 0.33 / 0.42 ms.
+- Direct top-level leaf path plus validity sink (no stored definition levels):
+  flat 41 allocs, 1.18 MB heap.
+- Dictionary decode fast path for all-valid pages with specialized widths, RLE
+  hybrid decoder rewrite (reserve, width-1 path, no per-value length checks),
+  and decompressed payload handed to Arrow without a copy: flat decode
+  0.12 ms, 49 allocations, 0.79 MB heap.
+- Encode: bulk-append for flat primitive leaves, specialized list-of-primitive
+  and struct-of-primitive walks, constant-level RLE runs and width-1 bit
+  packing, prefilled definition vectors, buffer reservation, small-dictionary
+  linear scan, hoisted value views in stats. `bench_encode_flat` went from
+  6.50 ms to 0.35 ms median; `bench_encode_nested` from 2.31 ms to 0.33 ms;
+  `bench_encode_struct` from 2.21 ms to 0.41 ms.
 
 For context, pyarrow 27 (the C++ reference implementation) on the same machine
 reads the equivalent uncompressed PLAIN files in about 0.21 ms (flat) and
-0.36 ms (nested), and writes them in about 1.56 ms and 1.82 ms.
-
-So writing is already competitive, while reading is 3-10x behind pyarrow. The
-gap is in the assembly path: per-entry loops, index lists copied into
-`Vec<Vec<u64>>`, and buffers copied with `Buffer.from_slice` instead of moved.
-Those are the next optimization targets.
+0.36 ms (nested), and writes them in about 1.56 ms and 1.82 ms. Quiver is now
+at or faster than pyarrow on these shapes.

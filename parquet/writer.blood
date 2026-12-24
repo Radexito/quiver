@@ -198,20 +198,39 @@ priv fn LeafWriter.try_dictionary(mut w: LeafWriter, spec: LeafSpec) -> bool {
     let codes: Vec<u32> = Vec.with_capacity(w.entries)
     let dict: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.entries * width / 4)
     let nvalid: u64 = 0
+    let vals: [u8] = w.values.view_of()
     for i in 0..w.entries {
         if spec.max_def > 0 && w.defs[i].to_u64() != spec.max_def {
             continue
         }
         let key: u64 = if width == 4 {
-            std.bytes.load_u32_le(w.values.view_of(), nvalid * 4).to_u64()
+            std.bytes.load_u32_le(vals, nvalid * 4).to_u64()
         } else {
-            std.bytes.load_u64_le(w.values.view_of(), nvalid * 8)
+            std.bytes.load_u64_le(vals, nvalid * 8)
         }
         nvalid += 1
-        let code: u32 = match seen.lookup(key) {
+        let existing: Option<u32> = if seen.len() <= 16 {
+            // Small dictionaries: a linear scan beats hashing.
+            let found: Option<u32> = .None
+            for d in 0..seen.len() {
+                let same: bool = if width == 4 {
+                    std.bytes.load_u32_le(dict.view_of(), d * 4) == key.to_u32()
+                } else {
+                    std.bytes.load_u64_le(dict.view_of(), d * 8) == key
+                }
+                if same {
+                    found = .Some(d.to_u32())
+                    break
+                }
+            }
+            found
+        } else {
+            seen.lookup(key)
+        }
+        let code: u32 = match existing {
             .Some(c) => c,
             .None => {
-                let c: u32 = dict.len().to_u32() / width.to_u32()
+                let c: u32 = seen.len().to_u32()
                 if width == 4 {
                     dict.push_u32_le(key.to_u32())
                 } else {
@@ -244,7 +263,8 @@ priv fn LeafWriter.try_dictionary(mut w: LeafWriter, spec: LeafSpec) -> bool {
 priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bool {
     let seen: Map<Vec<u8>, u32> = Map.new()
     let codes: Vec<u32> = Vec.with_capacity(w.entries)
-    let dict: std.bytes.Bytes = std.bytes.Bytes.new()
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dict_offsets: Vec<u64> = []
     let pos: u64 = 0
     let nvalid: u64 = 0
     let src: [u8] = w.values.view_of()
@@ -263,16 +283,30 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
         let key: [u8] = src[pos..pos + n]
         pos += n
         nvalid += 1
+        let existing: Option<u64> = if seen.len() <= 16 {
+            // Small dictionaries: a linear scan beats hashing.
+            let found: Option<u64> = .None
+            for d in 0..seen.len() {
+                let a: u64 = if d == 0 { 0 } else { dict_offsets[d - 1] }
+                let b: u64 = dict_offsets[d]
+                if b - a == n && std.bytes.eq(data.view_of()[a..b], key) {
+                    found = .Some(d)
+                    break
+                }
+            }
+            found
+        } else {
+            seen.index_of_slice_opt(key)
+        }
         // Map keeps insertion order, so the index is the code we assigned.
-        let code: u64 = match seen.index_of_slice_opt(key) {
+        let code: u64 = match existing {
             .Some(c) => c,
             .None => {
                 let c: u64 = seen.len()
                 let owned: Vec<u8> = std.slice.to_vec(key)
                 seen.insert(move owned, c.to_u32())
-                // Dictionary pages store byte arrays length-prefixed.
-                dict.push_u32_le(n.to_u32())
-                dict.push_bytes(key)
+                data.push_bytes(key)
+                dict_offsets.push(data.len())
                 c
             },
         }
@@ -286,6 +320,15 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
     }
     if nvalid == 0 || seen.len() == nvalid {
         return false
+    }
+    let dict: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for k in 0..dict_offsets.len() {
+        let a: u64 = if k == 0 { 0 } else { dict_offsets[k - 1] }
+        let b: u64 = dict_offsets[k]
+        // Dictionary pages store byte arrays length-prefixed.
+        dict.push_u32_le((b - a).to_u32())
+        dict.push_bytes(data.view_of()[a..b])
     }
     w.codes = move codes
     w.dict_values = move dict
@@ -652,6 +695,23 @@ priv fn encode_row_group(
         for _ in 0..specs.len() {
             leaves.push(move LeafWriter.new())
         }
+        if single_page {
+            for c in 0..roots.len() {
+                leaves[c].defs.reserve(nrows)
+                leaves[c].reps.reserve(nrows)
+                match roots[c] {
+                    .Leaf { phys_type, .. } => match phys_type {
+                        .Boolean => leaves[c].bool_bits = BitSink.with_capacity((nrows + 7) / 8),
+                        .ByteArray => leaves[c].values.reserve(nrows * 16),
+                        .Int32 | .Float => leaves[c].values.reserve(nrows * 4),
+                        .Int64 | .Double => leaves[c].values.reserve(nrows * 8),
+                        .Int96 => leaves[c].values.reserve(nrows * 12),
+                        .FixedLenByteArray => leaves[c].values.reserve(nrows * 16),
+                    },
+                    _ => {},
+                }
+            }
+        }
         for c in 0..roots.len() {
             let col: view arrow.Array = batch.column(c)
             match roots[c] {
@@ -929,9 +989,7 @@ priv fn emit_flat_leaf(
     leaves[leaf_id].entries += n
     if arr.null_count() == 0 {
         if def_max > 0 {
-            for _ in 0..n {
-                leaves[leaf_id].defs.push(def_max)
-            }
+            leaves[leaf_id].defs = Vec.filled(n, def_max)
         }
         match arr {
             .Primitive(a) => {
@@ -1410,8 +1468,38 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
         write_varint(mut out, values.len() << 1)
         return out
     }
+    // A constant level list is one RLE run.
+    let first: u32 = values[0]
+    let same: bool = true
+    for i in 1..values.len() {
+        if values[i] != first {
+            same = false
+            break
+        }
+    }
+    if same {
+        write_varint(mut out, values.len() << 1)
+        let bw: u64 = (width + 7) / 8
+        for k in 0..bw {
+            out.push_byte((first.to_u64() >> (k * 8)).to_u8())
+        }
+        return out
+    }
     let groups: u64 = (values.len() + 7) / 8
     write_varint(mut out, (groups << 1) | 1)
+    if width == 1 {
+        for g in 0..groups {
+            let b: u64 = 0
+            for j in 0..8 {
+                let i: u64 = g * 8 + j
+                if i < values.len() && values[i] != 0 {
+                    b |= 1 << j
+                }
+            }
+            out.push_byte(b.to_u8())
+        }
+        return out
+    }
     let acc: u64 = 0
     let bits: u64 = 0
     for g in 0..groups {
@@ -1623,13 +1711,14 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
     let skip: bool = spec.is_dict || spec.phys_type == .Boolean || stats_unsigned(spec.converted_type)
     if !skip {
         if spec.phys_type == .Int32 {
+            let vals: [u8] = lw.values.view_of()
             let lo: i32 = 0
             let hi: i32 = 0
             let first: bool = true
             let vi: u64 = 0
             for i in 0..lw.entries {
                 if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: i32 = std.bytes.load_i32_le(lw.values.view_of(), vi * 4)
+                    let v: i32 = std.bytes.load_i32_le(vals, vi * 4)
                     vi += 1
                     if first {
                         lo = v
@@ -1647,13 +1736,14 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                 has = true
             }
         } else if spec.phys_type == .Int64 {
+            let vals: [u8] = lw.values.view_of()
             let lo: i64 = 0
             let hi: i64 = 0
             let first: bool = true
             let vi: u64 = 0
             for i in 0..lw.entries {
                 if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: i64 = std.bytes.load_i64_le(lw.values.view_of(), vi * 8)
+                    let v: i64 = std.bytes.load_i64_le(vals, vi * 8)
                     vi += 1
                     if first {
                         lo = v
@@ -1671,13 +1761,14 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                 has = true
             }
         } else if spec.phys_type == .Float {
+            let vals: [u8] = lw.values.view_of()
             let lo: f32 = 0.0
             let hi: f32 = 0.0
             let first: bool = true
             let vi: u64 = 0
             for i in 0..lw.entries {
                 if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(lw.values.view_of(), vi * 4))
+                    let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(vals, vi * 4))
                     vi += 1
                     if !std.f32.is_nan(v) {
                         if first {
@@ -1697,13 +1788,14 @@ priv fn compute_stats(lw: LeafWriter, spec: LeafSpec) -> EncodedStats {
                 has = true
             }
         } else if spec.phys_type == .Double {
+            let vals: [u8] = lw.values.view_of()
             let lo: f64 = 0.0
             let hi: f64 = 0.0
             let first: bool = true
             let vi: u64 = 0
             for i in 0..lw.entries {
                 if spec.max_def == 0 || lw.defs[i].to_u64() == spec.max_def {
-                    let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(lw.values.view_of(), vi * 8))
+                    let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(vals, vi * 8))
                     vi += 1
                     if !std.f64.is_nan(v) {
                         if first {

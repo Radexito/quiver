@@ -95,9 +95,7 @@ priv fn decode_entries(
         } else {
             std.bytes.Bytes.new()
         }
-        let raw: [u8] = if !is_v2 && codec != .Uncompressed { v1_owned.view_of() } else { body }
-        let voff: u64 = 0
-        if is_v2 {
+        let voff: u64 = if is_v2 {
             if ph.rep_levels_byte_length < 0 || ph.def_levels_byte_length < 0 {
                 fail .UnsupportedSchema
             }
@@ -117,7 +115,10 @@ priv fn decode_entries(
             if max_def_u > 0 {
                 decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut level_scratch)?
             }
+            0
         } else {
+            let raw: [u8] = if codec != .Uncompressed { v1_owned.view_of() } else { body }
+            let voff: u64 = 0
             if max_rep_u > 0 {
                 if ph.rep_level_encoding == 4 {
                     let used: u64 = decode_legacy_bitpacked(raw[voff..], bit_width(max_rep_u), nvals, mut level_scratch)?
@@ -157,17 +158,14 @@ priv fn decode_entries(
                     voff += dlen
                 }
             }
+            voff
         }
-        let v2_owned: std.bytes.Bytes = if is_v2 && ph.is_compressed && codec != .Uncompressed {
-            let rl: u64 = ph.rep_levels_byte_length.to_u64()
-            let dl: u64 = ph.def_levels_byte_length.to_u64()
-            decompress_page(codec, body[rl + dl..], ph.uncompressed_page_size.to_u64() - rl - dl)?
-        } else {
-            std.bytes.Bytes.new()
-        }
-        let page: [u8] = if is_v2 {
+        // Owned payload when the values had to be decompressed; view otherwise.
+        let owned_payload: std.bytes.Bytes = if is_v2 {
             if ph.is_compressed && codec != .Uncompressed {
-                v2_owned.view_of()
+                let rl: u64 = ph.rep_levels_byte_length.to_u64()
+                let dl: u64 = ph.def_levels_byte_length.to_u64()
+                decompress_page(codec, body[rl + dl..], ph.uncompressed_page_size.to_u64() - rl - dl)?
             } else {
                 let rl: u64 = ph.rep_levels_byte_length.to_u64()
                 let dl: u64 = ph.def_levels_byte_length.to_u64()
@@ -175,10 +173,23 @@ priv fn decode_entries(
                 if vals_raw.len() != ph.uncompressed_page_size.to_u64() - rl - dl {
                     fail .InvalidPage
                 }
-                vals_raw
+                std.bytes.Bytes.new()
             }
+        } else if codec != .Uncompressed {
+            v1_owned.consume(voff)
+            move v1_owned
         } else {
-            raw[voff..]
+            std.bytes.Bytes.new()
+        }
+        let page: [u8] = if owned_payload.len() > 0 {
+            owned_payload.view_of()
+        } else if is_v2 {
+            let rl: u64 = ph.rep_levels_byte_length.to_u64()
+            let dl: u64 = ph.def_levels_byte_length.to_u64()
+            body[rl + dl..]
+        } else {
+            // V1 uncompressed: values directly follow the levels in `body`.
+            body[voff..]
         }
         let page_nulls: u64 = 0
         if keep_defs {
@@ -203,6 +214,27 @@ priv fn decode_entries(
         null_count += page_nulls
         if is_v2 && ph.num_nulls.to_u64() != page_nulls {
             fail .InvalidPage
+        }
+        // Single-page, all-valid PLAIN fixed-width columns can hand the
+        // decompressed buffer to Arrow without copying it.
+        if owned_payload.len() > 0 && ph.encoding == 0 && page_nulls == 0
+            && seen == 0 && nvals == total_values {
+            let fixed_width: u64 = if pt == .Int32 || pt == .Float {
+                4
+            } else if pt == .Int64 || pt == .Double {
+                8
+            } else if pt == .Int96 {
+                12
+            } else if pt == .FixedLenByteArray {
+                plan.type_length
+            } else {
+                0
+            }
+            if fixed_width > 0 && owned_payload.len() == nvals * fixed_width {
+                values = move owned_payload
+                seen += nvals
+                continue
+            }
         }
         if pt == .Boolean && ph.encoding == 3 {
             if page.len() < 4 {
@@ -240,6 +272,7 @@ priv fn decode_entries(
                 level_scratch,
                 max_def,
                 nvals,
+                page_nulls,
                 mut values,
                 mut offsets,
                 value_width(pt, plan.type_length),

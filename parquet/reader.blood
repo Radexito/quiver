@@ -240,6 +240,7 @@ priv fn decode_rle_hybrid(
         }
         return
     }
+    out.reserve(count)
     let pos: u64 = 0
     let byte_width: u64 = (bit_width + 7) / 8
     while out.len() < count {
@@ -266,22 +267,41 @@ priv fn decode_rle_hybrid(
             if (src.len() - pos) * 8 < need_bits {
                 fail .Truncated
             }
-            let bit_buf: u64 = 0
-            let bits: u64 = 0
-            let mask: u64 = (1 << bit_width) - 1
-            for _ in 0..(groups * 8) {
-                while bits < bit_width {
-                    bit_buf |= src[pos].to_u64() << bits
-                    pos += 1
-                    bits += 8
+            let remaining: u64 = count - out.len()
+            let total: u64 = groups * 8
+            let take: u64 = if total < remaining { total } else { remaining }
+            if bit_width == 1 {
+                let full: u64 = take / 8
+                for g in 0..full {
+                    let byte: u64 = src[pos + g].to_u64()
+                    for j in 0..8 {
+                        out.push(((byte >> j) & 1).to_u32())
+                    }
                 }
-                let v: u64 = bit_buf & mask
-                bit_buf >>= bit_width
-                bits -= bit_width
-                if out.len() < count {
-                    out.push(v.to_u32())
+                let tail: u64 = take % 8
+                if tail > 0 {
+                    let byte: u64 = src[pos + full].to_u64()
+                    for j in 0..tail {
+                        out.push(((byte >> j) & 1).to_u32())
+                    }
+                }
+            } else {
+                let bp: u64 = pos
+                let bit_buf: u64 = 0
+                let bits: u64 = 0
+                let mask: u64 = (1 << bit_width) - 1
+                for _ in 0..take {
+                    while bits < bit_width {
+                        bit_buf |= src[bp].to_u64() << bits
+                        bp += 1
+                        bits += 8
+                    }
+                    out.push((bit_buf & mask).to_u32())
+                    bit_buf >>= bit_width
+                    bits -= bit_width
                 }
             }
+            pos += groups * bit_width
         }
     }
 }
@@ -349,10 +369,53 @@ priv fn append_dict_values(
     defs: [u32],
     max_def: u32,
     nvals: u64,
+    page_nulls: u64,
     mut values: std.bytes.Bytes,
     mut offsets: std.bytes.Bytes,
     width: u64,
 ) fails { quiver.Error } {
+    // All-valid pages take tight loops without definition-level checks.
+    if page_nulls == 0 {
+        if pt == .ByteArray {
+            if nvals > codes.len() {
+                fail .InvalidPage
+            }
+            for i in 0..nvals {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict_len {
+                    fail .InvalidPage
+                }
+                let start: u64 = dict_offsets[code].to_u64()
+                let end: u64 = dict_offsets[code + 1].to_u64()
+                values.push_bytes(dict_values[start..end])
+                offsets.push_u32_le(values.len().to_u32())
+            }
+            return
+        }
+        if nvals > codes.len() {
+            fail .InvalidPage
+        }
+        if width == 4 {
+            for i in 0..nvals {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict_len {
+                    fail .InvalidPage
+                }
+                values.push_u32_le(std.bytes.load_u32_le(dict_values, code * 4))
+            }
+            return
+        }
+        if width == 8 {
+            for i in 0..nvals {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict_len {
+                    fail .InvalidPage
+                }
+                values.push_u64_le(std.bytes.load_u64_le(dict_values, code * 8))
+            }
+            return
+        }
+    }
     let vi: u64 = 0
     for i in 0..nvals {
         let valid: bool = max_def == 0 || defs[i] == max_def
