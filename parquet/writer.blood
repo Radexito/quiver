@@ -269,6 +269,10 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
     let pos: u64 = 0
     let nvalid: u64 = 0
     let src: [u8] = w.values.view_of()
+    let has_last: bool = false
+    let last_code: u64 = 0
+    let last_a: u64 = 0
+    let last_b: u64 = 0
     for i in 0..w.entries {
         if spec.max_def > 0 && w.defs[i].to_u64() != spec.max_def {
             continue
@@ -284,7 +288,9 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
         let key: [u8] = src[pos..pos + n]
         pos += n
         nvalid += 1
-        let existing: Option<u64> = if seen.len() <= 16 {
+        let existing: Option<u64> = if has_last && last_b - last_a == n && std.bytes.eq(data.view_of()[last_a..last_b], key) {
+            .Some(last_code)
+        } else if seen.len() <= 16 {
             // Small dictionaries: a linear scan beats hashing.
             let found: Option<u64> = .None
             for d in 0..seen.len() {
@@ -312,6 +318,10 @@ priv fn LeafWriter.try_dictionary_bytes(mut w: LeafWriter, spec: LeafSpec) -> bo
             },
         }
         codes.push(code.to_u32())
+        has_last = true
+        last_code = code
+        last_a = if code == 0 { 0 } else { dict_offsets[code - 1] }
+        last_b = dict_offsets[code]
         if nvalid == 16 && seen.len() == 16 {
             return false
         }
@@ -1027,12 +1037,58 @@ priv fn emit_flat_leaf(
         }
         return
     }
-    for i in start..end {
-        let valid: bool = arr.is_valid(i)
-        leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
-        if valid {
-            append_plain_value(arr, i, pt, mut leaves[leaf_id])?
-        }
+    match arr {
+        .Primitive(a) => {
+            let width: u64 = a.byte_width()
+            let off: u64 = a.offset() + start
+            let raw: [u8] = a.raw_values()
+            let direct: bool = pt != .Int96 && bulk_width(a.data_type()) is .Some(_)
+            for i in start..end {
+                let valid: bool = a.is_valid(i)
+                leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
+                if valid {
+                    if direct {
+                        let at: u64 = (off + i - start) * width
+                        if width == 4 {
+                            leaves[leaf_id].values.push_u32_le(std.bytes.load_u32_le(raw, at))
+                        } else {
+                            leaves[leaf_id].values.push_u64_le(std.bytes.load_u64_le(raw, at))
+                        }
+                    } else if pt == .Int96 {
+                        push_int96(mut leaves[leaf_id].values, a.i64_at(i))
+                    } else {
+                        push_primitive_value(a, i, mut leaves[leaf_id])?
+                    }
+                }
+            }
+        },
+        .Boolean(a) => for i in start..end {
+            let valid: bool = a.is_valid(i)
+            leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
+            if valid {
+                leaves[leaf_id].bool_bits.push(a.value(i))
+            }
+        },
+        .Binary(a) => for i in start..end {
+            let valid: bool = a.is_valid(i)
+            leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
+            if valid {
+                let xs: [u8] = a.bytes_at(i)
+                if xs.len() > 4_294_967_295 {
+                    fail .ValueTooLarge
+                }
+                leaves[leaf_id].values.push_u32_le(xs.len().to_u32())
+                leaves[leaf_id].values.push_bytes(xs)
+            }
+        },
+        .FixedSizeBinary(a) => for i in start..end {
+            let valid: bool = a.is_valid(i)
+            leaves[leaf_id].defs.push(if valid { def_max } else { 0 })
+            if valid {
+                leaves[leaf_id].values.push_bytes(a.bytes_at(i))
+            }
+        },
+        _ => fail .UnsupportedType,
     }
 }
 
@@ -1488,11 +1544,24 @@ priv fn encode_levels(values: [u32], width: u64) -> std.bytes.Bytes {
     let groups: u64 = (values.len() + 7) / 8
     write_varint(mut out, (groups << 1) | 1)
     if width == 1 {
-        for g in 0..groups {
+        let full: u64 = values.len() / 8
+        for g in 0..full {
+            let i: u64 = g * 8
+            let b: u64 = (values[i] & 1).to_u64()
+                | ((values[i + 1] & 1).to_u64() << 1)
+                | ((values[i + 2] & 1).to_u64() << 2)
+                | ((values[i + 3] & 1).to_u64() << 3)
+                | ((values[i + 4] & 1).to_u64() << 4)
+                | ((values[i + 5] & 1).to_u64() << 5)
+                | ((values[i + 6] & 1).to_u64() << 6)
+                | ((values[i + 7] & 1).to_u64() << 7)
+            out.push_byte(b.to_u8())
+        }
+        if full < groups {
+            let i: u64 = full * 8
             let b: u64 = 0
             for j in 0..8 {
-                let i: u64 = g * 8 + j
-                if i < values.len() && values[i] != 0 {
+                if i + j < values.len() && values[i + j] != 0 {
                     b |= 1 << j
                 }
             }

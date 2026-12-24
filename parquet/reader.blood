@@ -147,6 +147,26 @@ fn BitSink.with_capacity(bytes: u64) -> BitSink {
     BitSink { bytes: std.bytes.Bytes.with_capacity(bytes), acc: 0, n: 0 }
 }
 
+/// Append `count` one bits, filling whole bytes at once when aligned.
+fn BitSink.push_true(mut s: BitSink, count: u64) {
+    if count == 0 {
+        return
+    }
+    if s.n == 0 {
+        let full: u64 = count / 8
+        for _ in 0..full {
+            s.bytes.push_byte(255)
+        }
+        for _ in 0..(count % 8) {
+            s.push(true)
+        }
+    } else {
+        for _ in 0..count {
+            s.push(true)
+        }
+    }
+}
+
 fn BitSink.push(mut s: BitSink, bit: bool) {
     if bit {
         s.acc |= 1 << s.n

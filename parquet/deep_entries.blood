@@ -112,7 +112,9 @@ priv fn decode_entries(
             } else if rl != 0 {
                 fail .InvalidPage
             }
-            if max_def_u > 0 {
+            let skip_defs: bool = !keep_defs && ph.num_nulls == 0
+                && (ph.encoding == 0 || ph.encoding == 2 || ph.encoding == 3 || ph.encoding == 8)
+            if max_def_u > 0 && !skip_defs {
                 decode_rle_hybrid(body[rl..rl + dl], bit_width(max_def_u), nvals, mut level_scratch)?
             }
             0
@@ -202,12 +204,34 @@ priv fn decode_entries(
                 stored_defs.push(d)
             }
         } else if max_def != 0 {
-            // One pass builds the validity bitmap and counts nulls.
-            for d in level_scratch {
-                let ok: bool = d == max_def
-                validity.push(ok)
-                if !ok {
-                    page_nulls += 1
+            if is_v2 && ph.num_nulls == 0 && null_count == 0 && ph.encoding != 5 && ph.encoding != 6
+                && ph.encoding != 7 && ph.encoding != 9 {
+                // All-valid V2 page: levels were skipped, no validity bits needed yet.
+                page_nulls = 0
+            } else if is_v2 && ph.num_nulls == 0 {
+                // All valid, but earlier pages had nulls: only ones remain.
+                page_nulls = 0
+                validity.push_true(nvals)
+            } else {
+                let page_zero_count: u64 = 0
+                for d in level_scratch {
+                    if d != max_def {
+                        page_zero_count += 1
+                    }
+                }
+                page_nulls = page_zero_count
+                if page_zero_count == 0 {
+                    if null_count > 0 {
+                        validity.push_true(nvals)
+                    }
+                } else {
+                    if null_count == 0 {
+                        let prior: u64 = kept_entries - nvals
+                        validity.push_true(prior)
+                    }
+                    for d in level_scratch {
+                        validity.push(d == max_def)
+                    }
                 }
             }
         }
@@ -246,14 +270,20 @@ priv fn decode_entries(
             }
             codes.clear()
             decode_rle_hybrid(page[4..4 + rle_len], 1, nvals - page_nulls, mut codes)?
-            let k: u64 = 0
-            for i in 0..nvals {
-                let valid: bool = max_def == 0 || level_scratch[i] == max_def
-                if valid {
+            if page_nulls == 0 {
+                for k in 0..codes.len() {
                     bool_bits.push(codes[k] == 1)
-                    k += 1
-                } else {
-                    bool_bits.push(false)
+                }
+            } else {
+                let k: u64 = 0
+                for i in 0..nvals {
+                    let valid: bool = level_scratch[i] == max_def
+                    if valid {
+                        bool_bits.push(codes[k] == 1)
+                        k += 1
+                    } else {
+                        bool_bits.push(false)
+                    }
                 }
             }
         } else if ph.encoding == 2 || ph.encoding == 8 {
