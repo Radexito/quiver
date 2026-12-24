@@ -12,7 +12,7 @@ test "parquet writer emits delta binary packed integers" {
         arrow.Field.new("b", .Int32, false),
     ])
     let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [a.finish(), b.finish()])?
-    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .Delta })?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { value_encoding: .Delta })?
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
     assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.DeltaBinaryPacked)
     assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.DeltaBinaryPacked)
@@ -48,7 +48,7 @@ test "parquet writer emits byte stream split floats" {
         arrow.Field.new("g", .Float32, false),
     ])
     let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [f.finish(), g.finish()])?
-    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .ByteStreamSplit })?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { value_encoding: .ByteStreamSplit })?
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
     assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.ByteStreamSplit)
     assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.ByteStreamSplit)
@@ -87,7 +87,7 @@ test "delta and byte stream split keep nulls and non-matching types" {
         arrow.Field.new("s", .Utf8, true),
     ])
     let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [a.finish(), s.finish()])?
-    let bytes: Vec<u8> = encode_with(schema.clone(), [batch], Options { value_encoding: .Delta })?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { value_encoding: .Delta })?
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
     // Strings are not integer leaves: they fall back to PLAIN.
     assert meta.row_groups[0].columns[1].meta_data is .Some(cm) && cm.encodings.contains(.Plain)
@@ -98,6 +98,60 @@ test "delta and byte stream split keep nulls and non-matching types" {
             assert p.is_valid(0) && p.i64_at(0) == 5
             assert !p.is_valid(1)
             assert p.i64_at(2) == 9 && p.i64_at(3) == 20
+        },
+        _ => assert false,
+    }
+}
+
+test "parquet writer emits delta length byte array strings" {
+    let s = arrow.StringBuilder.new()
+    s.append("apple")?
+    s.append("appliance")?
+    s.append_null()
+    s.append("banana")?
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("s", .Utf8, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [s.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { value_encoding: .DeltaLengthByteArray })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.DeltaLengthByteArray)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Binary(a) => {
+            assert a.len() == 4
+            assert a.get_str(0)? == .Some("apple")
+            assert a.get_str(1)? == .Some("appliance")
+            assert a.get_str(2)? == .None
+            assert a.get_str(3)? == .Some("banana")
+        },
+        _ => assert false,
+    }
+}
+
+test "parquet writer emits delta byte array strings" {
+    let s = arrow.StringBuilder.new()
+    s.append("apple")?
+    s.append("appliance")?
+    s.append("apply")?
+    s.append_null()
+    s.append("banana")?
+    s.append("")?
+    let schema: arrow.Schema = arrow.Schema.new([arrow.Field.new("s", .Utf8, true)])
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), [s.finish()])?
+    let bytes: Vec<u8> = encode_with(schema, [batch], Options { value_encoding: .DeltaByteArray })?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.encodings.contains(.DeltaByteArray)
+    let (out_schema, batches) = decode_file(bytes)?
+    assert out_schema == schema
+    match batches[0].column(0) {
+        .Binary(a) => {
+            assert a.len() == 6
+            assert a.get_str(0)? == .Some("apple")
+            assert a.get_str(1)? == .Some("appliance")
+            assert a.get_str(2)? == .Some("apply")
+            assert a.get_str(3)? == .None
+            assert a.get_str(4)? == .Some("banana")
+            assert a.get_str(5)? == .Some("")
         },
         _ => assert false,
     }

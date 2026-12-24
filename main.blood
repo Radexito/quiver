@@ -295,6 +295,10 @@ priv fn pick_value_encoding(args: Vec<str>) -> parquet.ValueEncoding {
         .Delta
     } else if argv_has(args, "bss") {
         .ByteStreamSplit
+    } else if argv_has(args, "dla") {
+        .DeltaLengthByteArray
+    } else if argv_has(args, "dba") {
+        .DeltaByteArray
     } else {
         .Plain
     }

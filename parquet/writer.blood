@@ -24,6 +24,10 @@ pub enum ValueEncoding {
     Delta
     /// BYTE_STREAM_SPLIT for float leaves.
     ByteStreamSplit
+    /// DELTA_LENGTH_BYTE_ARRAY for byte-array leaves.
+    DeltaLengthByteArray
+    /// DELTA_BYTE_ARRAY for byte-array leaves.
+    DeltaByteArray
 }
 
 /// Whether low-cardinality columns are dictionary-encoded.
@@ -713,6 +717,10 @@ priv fn encode_row_group(
                 .DeltaBinaryPacked
             } else if options.value_encoding == .ByteStreamSplit && (specs[leaf].phys_type == .Float || specs[leaf].phys_type == .Double) {
                 .ByteStreamSplit
+            } else if options.value_encoding == .DeltaLengthByteArray && specs[leaf].phys_type == .ByteArray {
+                .DeltaLengthByteArray
+            } else if options.value_encoding == .DeltaByteArray && specs[leaf].phys_type == .ByteArray {
+                .DeltaByteArray
             } else {
                 .Plain
             }
@@ -730,7 +738,7 @@ priv fn encode_row_group(
                 infos[leaf].dict_offset = .Some(chunk_start)
                 wrote_dict = true
             }
-            let pages: EncodedPages = encode_pages(move lw, specs[leaf], options.page_version == .V2, value_enc)
+            let pages: EncodedPages = encode_pages(move lw, specs[leaf], options.page_version == .V2, value_enc)?
             let page_at: u64 = out.len()
             let enc: parquet.Encoding = value_enc
             let page_rows: u64 = if p + 1 < infos[leaf].page_first_rows.len() {
@@ -1440,7 +1448,7 @@ struct EncodedPages {
 ///
 /// V1 keeps levels and values together (levels length-prefixed). V2 splits
 /// them: levels are never compressed, values are compressed by the caller.
-priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool, value_enc: parquet.Encoding) -> EncodedPages {
+priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool, value_enc: parquet.Encoding) -> EncodedPages fails { quiver.Error } {
     let levels: std.bytes.Bytes = std.bytes.Bytes.new()
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     let rep_len: u64 = 0
@@ -1504,6 +1512,12 @@ priv fn encode_pages(move lw: LeafWriter, spec: LeafSpec, v2: bool, value_enc: p
         } else if value_enc == .ByteStreamSplit {
             let width: u64 = if spec.phys_type == .Float { 4 } else { 8 }
             let enc: std.bytes.Bytes = encode_byte_stream_split(lw.values.view_of(), nvalid, width)
+            body.push_bytes(enc.view_of())
+        } else if value_enc == .DeltaLengthByteArray {
+            let enc: std.bytes.Bytes = encode_delta_length_byte_array(lw.values.view_of(), nvalid)?
+            body.push_bytes(enc.view_of())
+        } else if value_enc == .DeltaByteArray {
+            let enc: std.bytes.Bytes = encode_delta_byte_array(lw.values.view_of(), nvalid)?
             body.push_bytes(enc.view_of())
         } else if spec.phys_type == .Boolean {
             body.push_bytes(lw.bool_bits.finish().view_of())

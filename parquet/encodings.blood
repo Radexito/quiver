@@ -255,3 +255,64 @@ pub fn encode_byte_stream_split(src: [u8], count: u64, width: u64) -> std.bytes.
     }
     out
 }
+
+/// Encode PLAIN byte-array content (u32 length prefixes) as DELTA_LENGTH_BYTE_ARRAY.
+pub fn encode_delta_length_byte_array(plain: [u8], count: u64) -> std.bytes.Bytes fails { quiver.Error } {
+    let lengths: Vec<i64> = Vec.with_capacity(count)
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len())
+    let pos: u64 = 0
+    for _ in 0..count {
+        if pos > plain.len() || plain.len() - pos < 4 {
+            fail .Truncated
+        }
+        let n: u64 = std.bytes.load_u32_le(plain, pos).to_u64()
+        pos += 4
+        if n > plain.len() - pos {
+            fail .Truncated
+        }
+        lengths.push(n.to_i64())
+        data.push_bytes(plain[pos..pos + n])
+        pos += n
+    }
+    let out: std.bytes.Bytes = encode_delta_i64(lengths.view_of(), count)
+    out.push_bytes(data.view_of())
+    out
+}
+
+/// Encode PLAIN byte-array content as DELTA_BYTE_ARRAY (prefix lengths, then a
+/// DELTA_LENGTH_BYTE_ARRAY of suffixes).
+pub fn encode_delta_byte_array(plain: [u8], count: u64) -> std.bytes.Bytes fails { quiver.Error } {
+    let prefixes: Vec<i64> = Vec.with_capacity(count)
+    let suffix_lengths: Vec<i64> = Vec.with_capacity(count)
+    let suffixes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len())
+    let pos: u64 = 0
+    let prev_start: u64 = 0
+    let prev_len: u64 = 0
+    for _ in 0..count {
+        if pos > plain.len() || plain.len() - pos < 4 {
+            fail .Truncated
+        }
+        let n: u64 = std.bytes.load_u32_le(plain, pos).to_u64()
+        pos += 4
+        if n > plain.len() - pos {
+            fail .Truncated
+        }
+        let cur_start: u64 = pos
+        let lim: u64 = if prev_len < n { prev_len } else { n }
+        let p: u64 = 0
+        while p < lim && plain[prev_start + p] == plain[cur_start + p] {
+            p += 1
+        }
+        prefixes.push(p.to_i64())
+        suffix_lengths.push((n - p).to_i64())
+        suffixes.push_bytes(plain[cur_start + p..cur_start + n])
+        prev_start = cur_start
+        prev_len = n
+        pos += n
+    }
+    let out: std.bytes.Bytes = encode_delta_i64(prefixes.view_of(), count)
+    let len_part: std.bytes.Bytes = encode_delta_i64(suffix_lengths.view_of(), count)
+    out.push_bytes(len_part.view_of())
+    out.push_bytes(suffixes.view_of())
+    out
+}
