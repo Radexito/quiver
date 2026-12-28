@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/anilozdev/quiver/actions/workflows/ci.yml/badge.svg)](https://github.com/anilozdev/quiver/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Blood 0.0.20](https://img.shields.io/badge/blood-0.0.20-orange.svg)](https://github.com/anomalyco/blood)
+[![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-orange.svg)](https://github.com/anomalyco/blood)
 
 Arrow and Parquet support for [Blood](https://blood-lang.org), the systems
 language with typed effects, ownership and a self-hosting compiler.
@@ -20,7 +20,7 @@ Add Quiver to a Blood package with its pinned release tag:
 blood pkg add github:anilozdev/quiver@v0.1.2
 ```
 
-Requires Blood 0.0.20 or newer. Quiver's `package.lock` pins the official
+Requires Blood 0.0.25 or newer. Quiver's `package.lock` pins the official
 `arrow`, `parquet`, `snappy`, `lz4` and `brotli` packages; run
 `blood pkg fetch` once in a fresh checkout.
 
@@ -152,7 +152,7 @@ The Blood toolchain is vendored under `.tools/blood` (not checked in):
 
 Dependencies (`arrow`, `parquet`, `snappy`, `lz4`, `brotli`) come from Blood's
 own package repository and are pinned in `package.lock`. CI installs Blood
-0.0.20 with a SHA-256 check and runs `check` and `test`.
+0.0.25 with a SHA-256 check and runs `check` and `test`.
 
 ## Contributing
 
