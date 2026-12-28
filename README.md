@@ -95,17 +95,22 @@ read back as equal tables. Fixtures live in `testdata/`.
 
 ## CLI
 
-The package has a small demo entry:
+The `examples` workspace member has a small demo entry (`examples.main`). It lives outside
+the library package so that projects fetching Quiver as a dependency never pick up the
+demo's host wiring or the benchmarks (see `workspace.blood`):
 
 ```sh
-blood run -- write /tmp/quiver_demo.parquet [snappy|gzip|zstd|lz4] [v2] [delta|bss|dla|dba]
-blood run -- convert /tmp/in.parquet /tmp/out.parquet [int96] [v2] [nodict] [bloom] [multipage] [delta|bss|dla|dba]
-blood run -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
-blood run -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
-blood run -- inspect /tmp/out.parquet
-blood run -- dict /tmp/in.parquet /tmp/out.parquet
-blood run -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
+blood run examples.main -- write /tmp/quiver_demo.parquet [snappy|gzip|zstd|lz4] [v2] [delta|bss|dla|dba]
+blood run examples.main -- convert /tmp/in.parquet /tmp/out.parquet [int96] [v2] [nodict] [bloom] [multipage] [delta|bss|dla|dba]
+blood run examples.main -- convert /tmp/pyarrow_in.parquet /tmp/quiver_out.parquet
+blood run examples.main -- ipc2parquet /tmp/in.arrow /tmp/out.parquet
+blood run examples.main -- inspect /tmp/out.parquet
+blood run examples.main -- dict /tmp/in.parquet /tmp/out.parquet
+blood run examples.main -- filter /tmp/in.parquet /tmp/out.parquet 0 eq 50
 ```
+
+Run the benchmarks with `blood bench` from the repository root (they are the public
+`bench_*` functions in `examples/bench.blood`, namespace `examples.bench`).
 
 `convert` reads any flat or nested Parquet file and writes it back,
 `dict` additionally rebuilds Arrow Dictionary columns (including nested
@@ -119,8 +124,10 @@ and bloom filters, then the decoded rows are filtered exactly.
 
 | Path | Contents |
 |---|---|
+| `workspace.blood` | Workspace: `members: [".", "examples"]` |
 | `lib.blood` | Package constants |
-| `main.blood` | Demo CLI (`write`, `convert`, `ipc2parquet`, `inspect`, `dict`, `filter`) |
+| `examples/main.blood` | Demo CLI (`write`, `convert`, `ipc2parquet`, `inspect`, `dict`, `filter`) — workspace member `examples`, entry `examples.main` |
+| `examples/bench.blood` | `blood bench` benchmarks — namespace `examples.bench` |
 | `table.blood` | `quiver.Table` |
 | `error.blood` | `quiver.Error` |
 | `parquet/compact.blood` | Thrift compact-protocol writer |
